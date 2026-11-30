@@ -1,0 +1,40 @@
+module research.contracts
+
+pub type AuditReport = {
+  url: Str,
+  summary: Str,
+  persisted_note: Str,
+}
+
+pub cap WebRead {
+  effect net.read
+  hosts ["dyadic.app", "docs.python.org"]
+  risk read
+}
+
+pub cap WorkspaceWrite {
+  effect fs.write
+  paths ["reports/**"]
+  risk mutate
+}
+
+pub cap MemRead {
+  effect memory.read
+  risk read
+}
+
+pub cap MemWrite {
+  effect memory.write
+  risk mutate
+}
+
+pub cap Console {
+  effect io.write
+  risk safe
+}
+
+pub role reason {
+  model: "dyadic/reason-v1"
+  fallback: ["dyadic/fast-v1"]
+  free_only: false
+}

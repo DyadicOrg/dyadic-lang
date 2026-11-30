@@ -1,0 +1,8 @@
+package research.search
+
+version "0.1.0"
+requires [WebRead]
+
+pub speculatable fx web_fetch(url: Str) -> Tainted<Str> with [WebRead] {
+  net.fetch(url)
+}

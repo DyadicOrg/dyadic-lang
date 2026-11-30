@@ -1,0 +1,79 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Dyadic",
+  "scopeName": "source.dyadic",
+  "fileTypes": ["dy", "dyt", "dyw", "dyp", "dys"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.dyadic", "match": "//.*$" },
+        { "name": "comment.line.number-sign.dyadic", "match": "#.*$" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.dyadic",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.dyadic", "match": "\\\\." }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.duration.dyadic", "match": "\\b[0-9]+(ms|s|m|h)\\b" },
+        { "name": "constant.numeric.float.dyadic", "match": "\\b[0-9]+\\.[0-9]+\\b" },
+        { "name": "constant.numeric.integer.dyadic", "match": "\\b[0-9]+\\b" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.declaration.dyadic",
+          "match": "\\b(module|import|pub|cap|type|enum|role|agent|fn|fx|speculatable|workflow|system|package|budget|version|requires)\\b"
+        },
+        {
+          "name": "keyword.control.dyadic",
+          "match": "\\b(let|if|else|match|when|retry|backoff|timeout|on|failure|stop|continue|require|approval|verify|using|with|within|for|return|allow|ask|deny|mode|audit)\\b"
+        },
+        {
+          "name": "constant.language.dyadic",
+          "match": "\\b(true|false|read|safe|mutate|danger|write_ahead|enforce|USD)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.dyadic",
+          "match": "\\b(Int|Float|Str|Bool|Duration|Cost|Void|Any|List|Tainted)\\b"
+        },
+        {
+          "name": "entity.name.type.dyadic",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.dyadic",
+          "match": "\\b(io|net|fs|memory|agent|shell)\\.[a-z_][a-zA-Z0-9_]*\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.dyadic", "match": "\\|>|->|=>|==|!=|<=|>=|&&|\\|\\||[+\\-*/%<>!=]" }
+      ]
+    }
+  }
+}

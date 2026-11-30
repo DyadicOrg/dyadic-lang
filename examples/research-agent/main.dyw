@@ -1,0 +1,25 @@
+workflow audit_release(url: Str) -> AuditReport
+  with [WebRead, WorkspaceWrite, MemRead, MemWrite, Console]
+  within default
+{
+  agent Analyst using role.reason with [WebRead] {
+    instructions: "Inspect sources carefully and preserve conflicting facts."
+    memory: true
+  }
+
+  let page = web_fetch(url) retry 2 backoff 100ms timeout 5s
+  let clean = verify(page) when len(page) > 0
+  let analysis = agent.run(Analyst, clean)
+
+  require approval("Persist verified audit report") for WorkspaceWrite
+  fs.write("reports/audit.txt", analysis)
+  memory.write(project, "last_audit_url", url)
+  let saved_url = memory.read(project, "last_audit_url")
+  io.print("Audit complete for " + saved_url)
+
+  AuditReport {
+    url: saved_url,
+    summary: analysis,
+    persisted_note: "reports/audit.txt",
+  }
+}

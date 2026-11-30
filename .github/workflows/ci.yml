@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-examples:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Run test suite
+        run: go test -race -v ./...
+      - name: Build CLI and verify examples
+        run: |
+          go build -o dyadic ./cmd/dyadic
+          ./dyadic check std/core.dyt
+          ./dyadic check examples/hello
+          ./dyadic build examples/hello -o /tmp/hello.dyc
+          ./dyadic run /tmp/hello.dyc --bundle /tmp/hello.bundle.json
+          ./dyadic verify /tmp/hello.bundle.json
+          ./dyadic check examples/research-agent
+          ./dyadic build examples/research-agent -o /tmp/research.dyc
+          ./dyadic run /tmp/research.dyc --sandbox /tmp/sandbox --approve --param url=https://dyadic.app/docs --bundle /tmp/research.bundle.json
+          ./dyadic verify /tmp/research.bundle.json

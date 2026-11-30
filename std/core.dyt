@@ -1,0 +1,23 @@
+module std.core
+
+pub type SearchHit = {
+  title: Str,
+  url: Str,
+}
+
+pub enum Outcome {
+  Ok(Str),
+  Retryable(Str),
+  Fatal(Str),
+}
+
+pub cap Console {
+  effect io.write
+  risk safe
+}
+
+pub fn str_len(s: Str) -> Int
+pub fn to_str(v: Any) -> Str
+pub fn contains_str(haystack: Str, needle: Str) -> Bool
+pub fn json_encode_value(v: Any) -> Str
+pub fx console_print(msg: Str) -> Void with [Console]

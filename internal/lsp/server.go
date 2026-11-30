@@ -1,0 +1,437 @@
+// Package lsp implements a Content-Length framed Language Server Protocol server over stdio
+// providing live diagnostics, document symbols, and hover metadata for Dyadic files.
+package lsp
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/DyadicOrg/dyadic-lang/internal/ast"
+	"github.com/DyadicOrg/dyadic-lang/internal/lexer"
+	"github.com/DyadicOrg/dyadic-lang/internal/parser"
+	"github.com/DyadicOrg/dyadic-lang/internal/project"
+	"github.com/DyadicOrg/dyadic-lang/internal/types"
+)
+
+type docState struct {
+	URI     string
+	Path    string
+	Text    string
+	Module  *ast.ModuleFile
+	Program *types.Program
+}
+
+type Server struct {
+	docs    map[string]*docState
+	closing bool
+}
+
+func NewServer() *Server {
+	return &Server{
+		docs: make(map[string]*docState),
+	}
+}
+
+type rpcMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+// Serve runs the JSON-RPC stdio message loop until EOF or exit.
+func (s *Server) Serve(in io.Reader, out io.Writer) error {
+	reader := bufio.NewReader(in)
+	for {
+		payload, err := readFrame(reader)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var req rpcMessage
+		if err := json.Unmarshal(payload, &req); err != nil {
+			continue
+		}
+		resp, notify, exit := s.handle(req)
+		if resp != nil {
+			if err := writeFrame(out, resp); err != nil {
+				return err
+			}
+		}
+		for _, n := range notify {
+			if err := writeFrame(out, n); err != nil {
+				return err
+			}
+		}
+		if exit {
+			return nil
+		}
+	}
+}
+
+func (s *Server) handle(req rpcMessage) (*rpcMessage, []*rpcMessage, bool) {
+	switch req.Method {
+	case "initialize":
+		return &rpcMessage{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"capabilities": map[string]any{
+					"textDocumentSync":       1,
+					"hoverProvider":          true,
+					"documentSymbolProvider": true,
+				},
+				"serverInfo": map[string]any{
+					"name":    "dyadic-lsp",
+					"version": "0.1.0",
+				},
+			},
+		}, nil, false
+
+	case "initialized":
+		return nil, nil, false
+
+	case "shutdown":
+		s.closing = true
+		return &rpcMessage{JSONRPC: "2.0", ID: req.ID, Result: nil}, nil, false
+
+	case "exit":
+		return nil, nil, true
+
+	case "textDocument/didOpen":
+		var p struct {
+			TextDocument struct {
+				URI  string `json:"uri"`
+				Text string `json:"text"`
+			} `json:"textDocument"`
+		}
+		if json.Unmarshal(req.Params, &p) == nil {
+			diag := s.updateDocument(p.TextDocument.URI, p.TextDocument.Text)
+			return nil, []*rpcMessage{diag}, false
+		}
+
+	case "textDocument/didChange":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+			ContentChanges []struct {
+				Text string `json:"text"`
+			} `json:"contentChanges"`
+		}
+		if json.Unmarshal(req.Params, &p) == nil && len(p.ContentChanges) > 0 {
+			latest := p.ContentChanges[len(p.ContentChanges)-1].Text
+			diag := s.updateDocument(p.TextDocument.URI, latest)
+			return nil, []*rpcMessage{diag}, false
+		}
+
+	case "textDocument/documentSymbol":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		return &rpcMessage{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  s.documentSymbols(p.TextDocument.URI),
+		}, nil, false
+
+	case "textDocument/hover":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+			Position struct {
+				Line      int `json:"line"`
+				Character int `json:"character"`
+			} `json:"position"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		return &rpcMessage{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  s.hover(p.TextDocument.URI, p.Position.Line, p.Position.Character),
+		}, nil, false
+	}
+
+	if len(req.ID) > 0 {
+		return &rpcMessage{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &rpcError{Code: -32601, Message: "method not supported: " + req.Method},
+		}, nil, false
+	}
+	return nil, nil, false
+}
+
+func (s *Server) updateDocument(uri, text string) *rpcMessage {
+	path := uriToPath(uri)
+	doc := &docState{URI: uri, Path: path, Text: text}
+	s.docs[uri] = doc
+
+	diags := make([]map[string]any, 0)
+	kind, err := project.ValidateExtension(path)
+	if err != nil {
+		diags = append(diags, toLSPDiagnostic(lexer.Span{Line: 1, Col: 1, Length: 1}, err.Error()))
+	} else {
+		mf, parseErr := parser.ParseFile(path, kind, text)
+		if parseErr != nil {
+			diags = append(diags, toLSPDiagnostic(extractSpanFromMessage(parseErr.Error()), parseErr.Error()))
+		} else {
+			doc.Module = mf
+			prog, checkErr := types.Check(nil, []*ast.ModuleFile{mf})
+			doc.Program = prog
+			if checkErr != nil && prog != nil {
+				for _, d := range prog.Diagnostics {
+					diags = append(diags, toLSPDiagnostic(d.Span, d.Message))
+				}
+			}
+		}
+	}
+
+	rawParams, _ := json.Marshal(map[string]any{
+		"uri":         uri,
+		"diagnostics": diags,
+	})
+	return &rpcMessage{
+		JSONRPC: "2.0",
+		Method:  "textDocument/publishDiagnostics",
+		Params:  json.RawMessage(rawParams),
+	}
+}
+
+func (s *Server) documentSymbols(uri string) []map[string]any {
+	doc, ok := s.docs[uri]
+	if !ok || doc.Module == nil {
+		return []map[string]any{}
+	}
+	symbols := make([]map[string]any, 0, len(doc.Module.Decls))
+	for _, decl := range doc.Module.Decls {
+		name := declName(decl)
+		if name == "" {
+			continue
+		}
+		rng := spanToLSPRange(decl.GetSpan())
+		symbols = append(symbols, map[string]any{
+			"name":           name,
+			"kind":           12,
+			"range":          rng,
+			"selectionRange": rng,
+		})
+	}
+	return symbols
+}
+
+func (s *Server) hover(uri string, line, char int) any {
+	doc, ok := s.docs[uri]
+	if !ok {
+		return nil
+	}
+	word := wordAt(doc.Text, line, char)
+	if word == "" {
+		return nil
+	}
+	var desc string
+	if doc.Program != nil {
+		if c, ok := doc.Program.Caps[word]; ok {
+			desc = fmt.Sprintf("```dyadic\ncap %s { effect %s, risk %s }\n```", c.Name, c.Effect, c.Risk)
+		} else if fn, ok := doc.Program.Functions[word]; ok {
+			kw := "fn"
+			if fn.Workflow {
+				kw = "workflow"
+			} else if fn.Effectful {
+				kw = "fx"
+			}
+			desc = fmt.Sprintf("```dyadic\n%s %s(...) -> %s\n```", kw, fn.Name, fn.ReturnType.Name)
+		} else if ag, ok := doc.Program.Agents[word]; ok {
+			desc = fmt.Sprintf("```dyadic\nagent %s using %s\n```", ag.Name, ag.Role)
+		} else if r, ok := doc.Program.Roles[word]; ok {
+			desc = fmt.Sprintf("```dyadic\nrole %s (model: %s)\n```", r.Name, r.Model)
+		}
+	}
+	if desc == "" {
+		return nil
+	}
+	return map[string]any{
+		"contents": map[string]any{
+			"kind":  "markdown",
+			"value": desc,
+		},
+	}
+}
+
+func declName(d ast.Decl) string {
+	switch x := d.(type) {
+	case *ast.TypeDecl:
+		return "type " + x.Name
+	case *ast.EnumDecl:
+		return "enum " + x.Name
+	case *ast.CapDecl:
+		return "cap " + x.Name
+	case *ast.RoleDecl:
+		return "role " + x.Name
+	case *ast.AgentDecl:
+		return "agent " + x.Name
+	case *ast.BudgetDecl:
+		return "budget " + x.Spec.Name
+	case *ast.FuncDecl:
+		return x.Name
+	default:
+		return ""
+	}
+}
+
+func uriToPath(uri string) string {
+	if strings.HasPrefix(uri, "file://") {
+		if u, err := url.Parse(uri); err == nil {
+			p := u.Path
+			if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+				p = p[1:]
+			}
+			return filepath.FromSlash(p)
+		}
+	}
+	if _, err := os.Stat(uri); err == nil {
+		return uri
+	}
+	return uri
+}
+
+func toLSPDiagnostic(span lexer.Span, msg string) map[string]any {
+	return map[string]any{
+		"range":    spanToLSPRange(span),
+		"severity": 1,
+		"source":   "dyadic",
+		"message":  msg,
+	}
+}
+
+func spanToLSPRange(span lexer.Span) map[string]any {
+	line := span.Line - 1
+	if line < 0 {
+		line = 0
+	}
+	col := span.Col - 1
+	if col < 0 {
+		col = 0
+	}
+	length := span.Length
+	if length <= 0 {
+		length = 1
+	}
+	return map[string]any{
+		"start": map[string]int{"line": line, "character": col},
+		"end":   map[string]int{"line": line, "character": col + length},
+	}
+}
+
+func extractSpanFromMessage(msg string) lexer.Span {
+	// Parse "file:line:col: message"
+	idx1 := strings.IndexByte(msg, ':')
+	if idx1 < 0 {
+		return lexer.Span{Line: 1, Col: 1, Length: 1}
+	}
+	rest := msg[idx1+1:]
+	// Skip Windows drive letter if present (e.g. C:\...)
+	if len(msg) > 1 && idx1 == 1 {
+		next := strings.IndexByte(rest, ':')
+		if next >= 0 {
+			rest = rest[next+1:]
+		}
+	}
+	parts := strings.SplitN(rest, ":", 3)
+	if len(parts) >= 2 {
+		line, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+		col, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err1 == nil && err2 == nil {
+			return lexer.Span{Line: line, Col: col, Length: 1}
+		}
+	}
+	return lexer.Span{Line: 1, Col: 1, Length: 1}
+}
+
+func wordAt(text string, line, char int) string {
+	lines := strings.Split(text, "\n")
+	if line < 0 || line >= len(lines) {
+		return ""
+	}
+	ln := lines[line]
+	if char < 0 || char >= len(ln) {
+		return ""
+	}
+	isIdent := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+	}
+	if !isIdent(ln[char]) {
+		return ""
+	}
+	start, end := char, char
+	for start > 0 && isIdent(ln[start-1]) {
+		start--
+	}
+	for end < len(ln) && isIdent(ln[end]) {
+		end++
+	}
+	return ln[start:end]
+}
+
+func readFrame(r *bufio.Reader) ([]byte, error) {
+	contentLen := -1
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "" {
+			break
+		}
+		if strings.HasPrefix(strings.ToLower(trimmed), "content-length:") {
+			val := strings.TrimSpace(trimmed[len("content-length:"):])
+			n, err := strconv.Atoi(val)
+			if err != nil {
+				return nil, fmt.Errorf("invalid Content-Length %q: %w", val, err)
+			}
+			contentLen = n
+		}
+	}
+	if contentLen < 0 {
+		return nil, fmt.Errorf("missing Content-Length header")
+	}
+	buf := make([]byte, contentLen)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+func writeFrame(w io.Writer, msg *rpcMessage) error {
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(b))
+	if _, err := io.WriteString(w, header); err != nil {
+		return err
+	}
+	_, err = w.Write(b)
+	return err
+}

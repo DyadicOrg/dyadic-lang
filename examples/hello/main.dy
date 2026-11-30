@@ -1,0 +1,16 @@
+module hello.main
+
+cap Console {
+  effect io.write
+  risk safe
+}
+
+fn format_greeting(target: Str) -> Str {
+  "Hello, " + target + "!"
+}
+
+workflow main() -> Str with [Console] {
+  let msg = format_greeting("world")
+  io.print(msg)
+  msg
+}

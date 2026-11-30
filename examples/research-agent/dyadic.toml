@@ -1,0 +1,11 @@
+[package]
+name = "research-agent"
+version = "0.1.0"
+entrypoint = "audit_release"
+license = "Apache-2.0"
+
+[build]
+target = "ir"
+out_dir = "build"
+strict = true
+max_nodes = 32
