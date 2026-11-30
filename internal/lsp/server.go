@@ -18,6 +18,7 @@ import (
 	"github.com/DyadicOrg/dyadic-lang/internal/parser"
 	"github.com/DyadicOrg/dyadic-lang/internal/project"
 	"github.com/DyadicOrg/dyadic-lang/internal/types"
+	"github.com/DyadicOrg/dyadic-lang/std"
 )
 
 type docState struct {
@@ -95,7 +96,11 @@ func (s *Server) handle(req rpcMessage) (*rpcMessage, []*rpcMessage, bool) {
 				"capabilities": map[string]any{
 					"textDocumentSync":       1,
 					"hoverProvider":          true,
+					"definitionProvider":     true,
 					"documentSymbolProvider": true,
+					"completionProvider": map[string]any{
+						"triggerCharacters": []string{".", ":"},
+					},
 				},
 				"serverInfo": map[string]any{
 					"name":    "dyadic-lsp",
@@ -170,6 +175,36 @@ func (s *Server) handle(req rpcMessage) (*rpcMessage, []*rpcMessage, bool) {
 			ID:      req.ID,
 			Result:  s.hover(p.TextDocument.URI, p.Position.Line, p.Position.Character),
 		}, nil, false
+
+	case "textDocument/definition":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+			Position struct {
+				Line      int `json:"line"`
+				Character int `json:"character"`
+			} `json:"position"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		return &rpcMessage{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  s.definition(p.TextDocument.URI, p.Position.Line, p.Position.Character),
+		}, nil, false
+
+	case "textDocument/completion":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		return &rpcMessage{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  s.completions(p.TextDocument.URI),
+		}, nil, false
 	}
 
 	if len(req.ID) > 0 {
@@ -184,24 +219,28 @@ func (s *Server) handle(req rpcMessage) (*rpcMessage, []*rpcMessage, bool) {
 
 func (s *Server) updateDocument(uri, text string) *rpcMessage {
 	path := uriToPath(uri)
-	doc := &docState{URI: uri, Path: path, Text: text}
+	cleanTarget := filepath.Clean(path)
+	doc := &docState{URI: uri, Path: cleanTarget, Text: text}
 	s.docs[uri] = doc
 
 	diags := make([]map[string]any, 0)
-	kind, err := project.ValidateExtension(path)
+	kind, err := project.ValidateExtension(cleanTarget)
 	if err != nil {
 		diags = append(diags, toLSPDiagnostic(lexer.Span{Line: 1, Col: 1, Length: 1}, err.Error()))
 	} else {
-		mf, parseErr := parser.ParseFile(path, kind, text)
+		mf, parseErr := parser.ParseFile(cleanTarget, kind, text)
 		if parseErr != nil {
 			diags = append(diags, toLSPDiagnostic(extractSpanFromMessage(parseErr.Error()), parseErr.Error()))
 		} else {
 			doc.Module = mf
-			prog, checkErr := types.Check(nil, []*ast.ModuleFile{mf})
+			allFiles := s.collectWorkspaceFiles(cleanTarget, mf)
+			prog, checkErr := types.Check(nil, allFiles)
 			doc.Program = prog
 			if checkErr != nil && prog != nil {
 				for _, d := range prog.Diagnostics {
-					diags = append(diags, toLSPDiagnostic(d.Span, d.Message))
+					if d.Span.File == "" || filepath.Clean(d.Span.File) == cleanTarget {
+						diags = append(diags, toLSPDiagnostic(d.Span, d.Message))
+					}
 				}
 			}
 		}
@@ -216,6 +255,153 @@ func (s *Server) updateDocument(uri, text string) *rpcMessage {
 		Method:  "textDocument/publishDiagnostics",
 		Params:  json.RawMessage(rawParams),
 	}
+}
+
+func (s *Server) collectWorkspaceFiles(activePath string, activeMF *ast.ModuleFile) []*ast.ModuleFile {
+	var all []*ast.ModuleFile
+	seenPaths := map[string]bool{activePath: true}
+
+	if root := findWorkspaceRoot(filepath.Dir(activePath)); root != "" {
+		if ws, err := project.Load(root); err == nil {
+			for _, sf := range ws.Files {
+				clean := filepath.Clean(sf.Path)
+				if seenPaths[clean] {
+					continue
+				}
+				seenPaths[clean] = true
+				content := sf.Content
+				for _, openDoc := range s.docs {
+					if filepath.Clean(openDoc.Path) == clean {
+						content = openDoc.Text
+						break
+					}
+				}
+				if parsed, err := parser.ParseFile(clean, sf.Kind, content); err == nil {
+					all = append(all, parsed)
+				}
+			}
+		}
+	}
+	all = append(all, activeMF)
+
+	// Append embedded std.* modules matching workspace imports.
+	builtins := std.BuiltinModules()
+	loadedStd := map[string]bool{}
+	for _, f := range all {
+		for _, imp := range f.Imports {
+			if loadedStd[imp.Path] {
+				continue
+			}
+			if b, ok := builtins[imp.Path]; ok {
+				loadedStd[imp.Path] = true
+				kind, _ := project.ValidateExtension(b.Path)
+				if parsed, err := parser.ParseFile(b.Path, kind, b.Content); err == nil {
+					all = append(all, parsed)
+				}
+			}
+		}
+	}
+	return all
+}
+
+func findWorkspaceRoot(startDir string) string {
+	dir := startDir
+	for {
+		if dir == "" || dir == "." {
+			return ""
+		}
+		if _, err := os.Stat(filepath.Join(dir, "dyadic.toml")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+func (s *Server) definition(uri string, line, char int) any {
+	doc, ok := s.docs[uri]
+	if !ok || doc.Program == nil {
+		return nil
+	}
+	word := wordAt(doc.Text, line, char)
+	if word == "" {
+		return nil
+	}
+	var span *lexer.Span
+	if d, ok := doc.Program.Caps[word]; ok {
+		span = &d.Span
+	} else if d, ok := doc.Program.Functions[word]; ok {
+		span = &d.Span
+	} else if d, ok := doc.Program.Roles[word]; ok {
+		span = &d.Span
+	} else if d, ok := doc.Program.Agents[word]; ok {
+		span = &d.Span
+	} else if d, ok := doc.Program.Types[word]; ok {
+		span = &d.Span
+	} else if d, ok := doc.Program.Enums[word]; ok {
+		span = &d.Span
+	}
+	if span == nil || span.File == "" {
+		return nil
+	}
+	targetURI := pathToURI(span.File)
+	return map[string]any{
+		"uri":   targetURI,
+		"range": spanToLSPRange(*span),
+	}
+}
+
+func (s *Server) completions(uri string) []map[string]any {
+	items := []map[string]any{
+		{"label": "workflow", "kind": 14},
+		{"label": "fn", "kind": 14},
+		{"label": "fx", "kind": 14},
+		{"label": "speculatable", "kind": 14},
+		{"label": "cap", "kind": 14},
+		{"label": "role", "kind": 14},
+		{"label": "agent", "kind": 14},
+		{"label": "verify", "kind": 3},
+		{"label": "require approval", "kind": 15},
+		{"label": "io.print", "kind": 3},
+		{"label": "net.fetch", "kind": 3},
+		{"label": "net.search", "kind": 3},
+		{"label": "fs.read", "kind": 3},
+		{"label": "fs.write", "kind": 3},
+		{"label": "memory.read", "kind": 3},
+		{"label": "memory.write", "kind": 3},
+		{"label": "memory.list", "kind": 3},
+		{"label": "agent.run", "kind": 3},
+		{"label": "map", "kind": 3},
+		{"label": "filter", "kind": 3},
+		{"label": "fold", "kind": 3},
+		{"label": "sha256", "kind": 3},
+	}
+	if doc, ok := s.docs[uri]; ok && doc.Program != nil {
+		for name := range doc.Program.Functions {
+			items = append(items, map[string]any{"label": name, "kind": 3})
+		}
+		for name := range doc.Program.Caps {
+			items = append(items, map[string]any{"label": name, "kind": 7})
+		}
+		for name := range doc.Program.Types {
+			items = append(items, map[string]any{"label": name, "kind": 22})
+		}
+		for name := range doc.Program.Enums {
+			items = append(items, map[string]any{"label": name, "kind": 13})
+		}
+	}
+	return items
+}
+
+func pathToURI(p string) string {
+	slash := filepath.ToSlash(filepath.Clean(p))
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	return "file://" + slash
 }
 
 func (s *Server) documentSymbols(uri string) []map[string]any {

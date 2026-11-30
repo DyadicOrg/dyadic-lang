@@ -1,0 +1,24 @@
+module std.collections
+
+pub fn sum_ints(xs: List<Int>) -> Int {
+  fold(xs, 0, (acc, x) => acc + x)
+}
+
+pub fn count_positive(xs: List<Int>) -> Int {
+  len(xs |> filter(x => x > 0))
+}
+
+pub fn compact_non_empty(xs: List<Str>) -> List<Str> {
+  xs |> filter(s => len(trim(s)) > 0) |> map(s => trim(s))
+}
+
+pub fn any_empty(xs: List<Str>) -> Bool {
+  any(xs, s => len(trim(s)) == 0)
+}
+
+test "std.collections pipeline helpers" {
+  assert_eq(sum_ints([1, 2, 3, 4]), 10)
+  assert_eq(count_positive([-2, 0, 3, 7]), 2)
+  assert_eq(compact_non_empty([" a ", "", "b"]), ["a", "b"])
+  assert(any_empty(["ok", " "]))
+}

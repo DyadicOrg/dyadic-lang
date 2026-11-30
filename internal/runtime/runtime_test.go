@@ -198,3 +198,85 @@ workflow compare_sources() -> Str with [WebRead] {
 		t.Fatalf("expected >= 2 evidence findings, got %d", len(res.Evidence.Findings))
 	}
 }
+
+func TestRuntimeParallelConcurrencyFallbackFreeOnlyAndModes(t *testing.T) {
+	// High-concurrency parallel wave execution + nested verify(net.fetch) stress check for -race.
+	parallelSrc := `module demo.race
+
+cap WebRead {
+  effect net.read
+  hosts ["dyadic.app"]
+  risk read
+}
+
+workflow fanout() -> Str with [WebRead] within { calls: 32, nodes: 32, concurrency: 8 } {
+  let a = verify(net.fetch("https://dyadic.app/1"))
+  let b = verify(net.fetch("https://dyadic.app/2"))
+  let c = verify(net.fetch("https://dyadic.app/3"))
+  let d = verify(net.fetch("https://dyadic.app/4"))
+  let e = verify(net.fetch("https://dyadic.app/5"))
+  let f = verify(net.fetch("https://dyadic.app/6"))
+  a + "|" + b + "|" + c + "|" + d + "|" + e + "|" + f
+}
+`
+	modPar := compileProgram(t, parallelSrc)
+	resPar, err := Run(context.Background(), modPar, "fanout", nil, Options{SandboxDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("parallel fanout failed: %v", err)
+	}
+	if len(resPar.Leases) != 6 {
+		t.Fatalf("expected 6 single-use leases, got %d", len(resPar.Leases))
+	}
+
+	// Fallback model routing + Black Box agent.fallback event check
+	fbSrc := `module demo.fallback
+
+cap WebRead {
+  effect net.read
+  risk read
+}
+
+role primary_with_fb {
+  model: "paid/primary-fail"
+  fallback: ["free/backup:free"]
+  free_only: false
+}
+
+role strict_free {
+  model: "paid/only"
+  free_only: true
+}
+
+workflow run_fb() -> Str with [WebRead] {
+  agent A using role.primary_with_fb with [WebRead] { instructions: "Help" }
+  agent.run(A, "hello")
+}
+
+workflow fail_free_only() -> Str with [WebRead] {
+  agent B using role.strict_free with [WebRead] { instructions: "Strict" }
+  agent.run(B, "hello")
+}
+`
+	modFB := compileProgram(t, fbSrc)
+	var calledModels []string
+	resFB, err := Run(context.Background(), modFB, "run_fb", nil, Options{
+		SandboxDir: t.TempDir(),
+		AgentFunc: func(ctx context.Context, role ir.IRRole, agent ir.IRAgent, input string) (string, error) {
+			calledModels = append(calledModels, role.Model)
+			if role.Model == "paid/primary-fail" {
+				return "", context.DeadlineExceeded
+			}
+			return "recovered via " + role.Model, nil
+		},
+	})
+	if err != nil || resFB.Output != "recovered via free/backup:free" {
+		t.Fatalf("expected fallback recovery, got (%v, %v)", resFB.Output, err)
+	}
+	if strings.Join(calledModels, ",") != "paid/primary-fail,free/backup:free" {
+		t.Fatalf("unexpected model call order: %v", calledModels)
+	}
+
+	if _, err := Run(context.Background(), modFB, "fail_free_only", nil, Options{SandboxDir: t.TempDir()}); err == nil || !strings.Contains(err.Error(), "free_only") {
+		t.Fatalf("expected free_only violation error, got %v", err)
+	}
+}

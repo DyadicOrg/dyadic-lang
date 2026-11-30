@@ -68,6 +68,26 @@ func (m *MemoryStore) Read(scope, key string) (string, bool, error) {
 	return e.Value, true, nil
 }
 
+func (m *MemoryStore) List(scope string) ([]any, error) {
+	if !validMemoryScope(scope) {
+		return nil, fmt.Errorf("invalid memory scope %q (expected user, project, or run)", scope)
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	keys := make([]string, 0)
+	for _, e := range m.entries {
+		if e.Scope == scope {
+			keys = append(keys, e.Key)
+		}
+	}
+	sort.Strings(keys)
+	out := make([]any, len(keys))
+	for i, k := range keys {
+		out[i] = k
+	}
+	return out, nil
+}
+
 func (m *MemoryStore) Write(scope, key, value, nodeID, sourceHash string) error {
 	if !validMemoryScope(scope) {
 		return fmt.Errorf("invalid memory scope %q (expected user, project, or run)", scope)

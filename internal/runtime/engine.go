@@ -18,9 +18,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/DyadicOrg/dyadic-lang/internal/blackbox"
@@ -148,12 +148,14 @@ type runSession struct {
 	opts      Options
 	capsByID  map[string]ir.IRCap
 	rolesByID map[string]ir.IRRole
+	enumsByID map[string]ir.IREnum
 	funcsByID map[string]ir.IRFunction
 	graphsBy  map[string]ir.IRGraph
 	rulesByID map[string]string
 	recorder  *blackbox.Recorder
 	memory    *MemoryStore
 	budget    *BudgetTracker
+	nestedSeq atomic.Int64
 	mu        sync.Mutex
 	leases    []*Lease
 	approved  map[string]bool
@@ -179,10 +181,15 @@ func Run(ctx context.Context, mod *ir.IRModule, graphName string, params map[str
 		}
 	}
 
+	enumsByID := make(map[string]ir.IREnum, len(mod.Enums))
+	for _, en := range mod.Enums {
+		enumsByID[en.Name] = en
+	}
+
 	if entryGraph == nil {
 		// Allow executing pure function as entrypoint if no graph matches.
 		if fn, ok := findFunction(mod, graphName); ok {
-			return runPureEntrypoint(mod, fn, params, opts)
+			return runPureEntrypoint(mod, enumsByID, fn, params, opts)
 		}
 		return nil, fmt.Errorf("entrypoint %q not found in module %q", graphName, mod.Module)
 	}
@@ -236,6 +243,7 @@ func Run(ctx context.Context, mod *ir.IRModule, graphName string, params map[str
 		opts:      opts,
 		capsByID:  capsByID,
 		rolesByID: rolesByID,
+		enumsByID: enumsByID,
 		funcsByID: funcsByID,
 		graphsBy:  graphsBy,
 		rulesByID: rulesByID,
@@ -307,7 +315,7 @@ func Run(ctx context.Context, mod *ir.IRModule, graphName string, params map[str
 	return res, nil
 }
 
-func runPureEntrypoint(mod *ir.IRModule, fn ir.IRFunction, params map[string]any, opts Options) (*ExecutionResult, error) {
+func runPureEntrypoint(mod *ir.IRModule, enums map[string]ir.IREnum, fn ir.IRFunction, params map[string]any, opts Options) (*ExecutionResult, error) {
 	runID := opts.RunID
 	if runID == "" {
 		runID = newRunID()
@@ -325,7 +333,7 @@ func runPureEntrypoint(mod *ir.IRModule, fn ir.IRFunction, params map[string]any
 	for _, p := range fn.Params {
 		args = append(args, params[p.Name])
 	}
-	out, err := evalPureFunction(funcs, fn, args, 0)
+	out, err := evalPureFunction(funcs, enums, fn, args, 0)
 	status := "completed"
 	evType := "run.completed"
 	evStat := "ok"
@@ -495,7 +503,7 @@ func (s *runSession) executeNode(
 	stateMu.Unlock()
 
 	if n.When != nil {
-		condVal, err := evalExpr(ctx, s, &g, s.funcsByID, *n.When, envSnap, futSnap, 0)
+		condVal, err := evalExpr(ctx, s, &g, s.funcsByID, s.enumsByID, *n.When, envSnap, futSnap, 0)
 		if err != nil {
 			tr.Status = "failed"
 			tr.Error = err.Error()
@@ -517,7 +525,7 @@ func (s *runSession) executeNode(
 
 	args := make([]any, len(n.Inputs))
 	for i, in := range n.Inputs {
-		v, err := evalExpr(ctx, s, &g, s.funcsByID, in, envSnap, futSnap, 0)
+		v, err := evalExpr(ctx, s, &g, s.funcsByID, s.enumsByID, in, envSnap, futSnap, 0)
 		if err != nil {
 			tr.Status = "failed"
 			tr.Error = err.Error()
@@ -683,7 +691,7 @@ func (s *runSession) dispatchNodeOp(
 	switch n.Op {
 	case "const", "pure_call", "branch", "return", "verify_taint":
 		if n.Op == "pure_call" && n.Symbol != "" && n.Symbol != "eval" {
-			return callPureOrBuiltin(s.funcsByID, n.Symbol, args, 0)
+			return callPureOrBuiltin(s.funcsByID, s.enumsByID, n.Symbol, args, 0)
 		}
 		if len(args) > 0 {
 			return args[0], nil
@@ -702,11 +710,7 @@ func (s *runSession) dispatchNodeOp(
 		} else if len(args) == 1 {
 			inputStr = asString(args[0])
 		}
-		if s.opts.AgentFunc != nil {
-			return s.opts.AgentFunc(ctx, role, ag, inputStr)
-		}
-		// Deterministic offline fallback agent summary when no live LLM endpoint is bound.
-		return fmt.Sprintf("[%s/%s] verified analysis of %d chars: %s", ag.Name, role.Model, len(inputStr), truncateText(inputStr, 140)), nil
+		return s.runAgentWithRoleRouting(ctx, n.ID, role, ag, inputStr)
 
 	case "speculate_read", "effect_call":
 		if subGraph, ok := s.graphsBy[n.Symbol]; ok {
@@ -772,6 +776,12 @@ func (s *runSession) dispatchHostBuiltin(ctx context.Context, n ir.IRNode, args 
 		}
 		val, _, err := s.memory.Read(asString(args[0]), asString(args[1]))
 		return val, err
+
+	case "memory.list":
+		if len(args) < 1 {
+			return nil, errors.New("memory.list expects scope")
+		}
+		return s.memory.List(asString(args[0]))
 
 	case "memory.write":
 		if len(args) < 3 {
@@ -884,6 +894,15 @@ func (s *runSession) checkApproval(capName, reason string) error {
 	if s.opts.AutoApprove {
 		return nil
 	}
+	if s.mod.SystemMode == "permissive" || s.mod.SystemMode == "observe" {
+		_, _, _ = s.recorder.Record(blackbox.EventInput{
+			Type:   "policy.override",
+			Status: "ok",
+			Name:   capName,
+			Attrs:  map[string]any{"mode": s.mod.SystemMode, "reason": reason},
+		})
+		return nil
+	}
 	if s.opts.ApprovalFunc != nil {
 		if s.opts.ApprovalFunc(capName, reason) {
 			return nil
@@ -906,10 +925,13 @@ func (s *runSession) issueLease(nodeID, capName string, args []any) (*Lease, err
 		return nil, fmt.Errorf("capability %q denied by system policy", capName)
 	}
 	if (rule == "ask" || capSpec.Risk == "danger") && !s.approved[capName] && !s.opts.AutoApprove {
-		if s.opts.ApprovalFunc == nil || !s.opts.ApprovalFunc(capName, "policy ask gate") {
+		if s.mod.SystemMode == "permissive" || s.mod.SystemMode == "observe" {
+			s.approved[capName] = true
+		} else if s.opts.ApprovalFunc == nil || !s.opts.ApprovalFunc(capName, "policy ask gate") {
 			return nil, fmt.Errorf("capability %q requires interactive approval by system policy", capName)
+		} else {
+			s.approved[capName] = true
 		}
-		s.approved[capName] = true
 	}
 
 	l := &Lease{
@@ -924,6 +946,119 @@ func (s *runSession) issueLease(nodeID, capName string, args []any) (*Lease, err
 	}
 	s.leases = append(s.leases, l)
 	return l, nil
+}
+
+func (s *runSession) runAgentWithRoleRouting(ctx context.Context, nodeID string, role ir.IRRole, ag ir.IRAgent, inputStr string) (string, error) {
+	candidates := make([]string, 0, 1+len(role.Fallback))
+	if role.Model != "" {
+		candidates = append(candidates, role.Model)
+	}
+	candidates = append(candidates, role.Fallback...)
+	if len(candidates) == 0 {
+		candidates = append(candidates, "local/default")
+	}
+
+	filtered := candidates
+	if role.FreeOnly {
+		var freeCands []string
+		for _, m := range candidates {
+			if isFreeModel(m) {
+				freeCands = append(freeCands, m)
+			}
+		}
+		if len(freeCands) == 0 {
+			return "", fmt.Errorf("role %q specifies free_only=true but none of %v is a free model", role.Name, candidates)
+		}
+		filtered = freeCands
+	}
+
+	var lastErr error
+	for idx, model := range filtered {
+		candRole := role
+		candRole.Model = model
+		var out string
+		var err error
+		if s.opts.AgentFunc != nil {
+			out, err = s.opts.AgentFunc(ctx, candRole, ag, inputStr)
+		} else if apiURL := os.Getenv("DYADIC_LLM_URL"); apiURL != "" {
+			out, err = callOpenAICompatible(ctx, apiURL, os.Getenv("DYADIC_LLM_API_KEY"), model, ag.Instructions, inputStr)
+		} else {
+			return fmt.Sprintf("[%s/%s] verified analysis of %d chars: %s", ag.Name, model, len(inputStr), truncateText(inputStr, 140)), nil
+		}
+		if err == nil {
+			if idx > 0 {
+				_, _, _ = s.recorder.Record(blackbox.EventInput{
+					Type:   "agent.fallback",
+					Status: "ok",
+					Name:   ag.Name,
+					Attrs:  map[string]any{"node": nodeID, "selected_model": model, "attempt": idx + 1},
+				})
+			}
+			return out, nil
+		}
+		lastErr = err
+		_, _, _ = s.recorder.Record(blackbox.EventInput{
+			Type:   "agent.model_failed",
+			Status: "error",
+			Name:   ag.Name,
+			Attrs:  map[string]any{"node": nodeID, "model": model, "error": err.Error()},
+		})
+	}
+	return "", lastErr
+}
+
+func isFreeModel(model string) bool {
+	lower := strings.ToLower(model)
+	return strings.Contains(lower, ":free") || strings.Contains(lower, "free") || strings.HasPrefix(lower, "local/")
+}
+
+func callOpenAICompatible(ctx context.Context, endpoint, apiKey, model, systemPrompt, userPrompt string) (string, error) {
+	payload := map[string]any{
+		"model": model,
+		"messages": []map[string]string{
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": userPrompt},
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	target := strings.TrimRight(endpoint, "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode >= 300 {
+		return "", fmt.Errorf("LLM provider HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", err
+	}
+	if len(parsed.Choices) == 0 {
+		return "", errors.New("LLM response contained no choices")
+	}
+	return parsed.Choices[0].Message.Content, nil
 }
 
 func (s *runSession) recorderRunID() string {
@@ -986,172 +1121,6 @@ func (s *runSession) collectConflicts() []EvidenceConflict {
 	return conflicts
 }
 
-func evalExpr(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[string]ir.IRFunction, expr ir.IRExpr, env map[string]any, futures map[string]any, depth int) (any, error) {
-	if depth > 64 {
-		return nil, errors.New("expression recursion limit exceeded")
-	}
-	switch expr.Kind {
-	case "lit":
-		return expr.Value, nil
-	case "var":
-		if v, ok := env[expr.Name]; ok {
-			return v, nil
-		}
-		return expr.Name, nil
-	case "future":
-		if expr.Future == nil {
-			return nil, nil
-		}
-		val := futures[expr.Future.Node]
-		if expr.Future.Field != "" {
-			val = lookupField(val, expr.Future.Field)
-		}
-		return val, nil
-	case "list":
-		out := make([]any, len(expr.Args))
-		for i, a := range expr.Args {
-			v, err := evalExpr(ctx, sess, g, funcs, a, env, futures, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = v
-		}
-		return out, nil
-	case "struct":
-		out := map[string]any{"_type": expr.Name}
-		for _, f := range expr.Fields {
-			v, err := evalExpr(ctx, sess, g, funcs, f.Value, env, futures, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out[f.Name] = v
-		}
-		return out, nil
-	case "verify":
-		if len(expr.Args) == 0 {
-			return nil, nil
-		}
-		return evalExpr(ctx, sess, g, funcs, expr.Args[0], env, futures, depth+1)
-	case "unary":
-		v, err := evalExpr(ctx, sess, g, funcs, expr.Args[0], env, futures, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		switch expr.Name {
-		case "!":
-			return !asBool(v), nil
-		case "-":
-			if iv, ok := asInt64(v); ok {
-				return -iv, nil
-			}
-			return -asFloat64(v), nil
-		}
-		return v, nil
-	case "binary":
-		l, err := evalExpr(ctx, sess, g, funcs, expr.Args[0], env, futures, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		if (expr.Name == "&&" || expr.Name == "and") && !asBool(l) {
-			return false, nil
-		}
-		if (expr.Name == "||" || expr.Name == "or") && asBool(l) {
-			return true, nil
-		}
-		r, err := evalExpr(ctx, sess, g, funcs, expr.Args[1], env, futures, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		return evalBinary(expr.Name, l, r), nil
-	case "field":
-		target, err := evalExpr(ctx, sess, g, funcs, expr.Args[0], env, futures, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		return lookupField(target, expr.Name), nil
-	case "index":
-		target, err := evalExpr(ctx, sess, g, funcs, expr.Args[0], env, futures, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		idx, err := evalExpr(ctx, sess, g, funcs, expr.Args[1], env, futures, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		i, _ := asInt64(idx)
-		if arr, ok := target.([]any); ok && int(i) >= 0 && int(i) < len(arr) {
-			return arr[int(i)], nil
-		}
-		return nil, nil
-	case "call":
-		args := make([]any, len(expr.Args))
-		for i, a := range expr.Args {
-			v, err := evalExpr(ctx, sess, g, funcs, a, env, futures, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			args[i] = v
-		}
-		if sess != nil && g != nil {
-			if out, handled, err := sess.tryNestedEffectCall(ctx, *g, expr.Name, args, env, futures); handled {
-				return out, err
-			}
-		}
-		return callPureOrBuiltin(funcs, expr.Name, args, depth+1)
-	case "if":
-		cond, err := evalExpr(ctx, sess, g, funcs, *expr.Cond, env, futures, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		branch := expr.Else
-		if asBool(cond) {
-			branch = expr.Then
-		}
-		local := cloneMap(env)
-		var last any
-		for _, st := range branch {
-			switch st.Kind {
-			case "let":
-				v, err := evalExpr(ctx, sess, g, funcs, *st.Expr, local, futures, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				local[st.Name] = v
-				last = v
-			case "return", "expr":
-				if st.Expr != nil {
-					v, err := evalExpr(ctx, sess, g, funcs, *st.Expr, local, futures, depth+1)
-					if err != nil {
-						return nil, err
-					}
-					last = v
-					if st.Kind == "return" {
-						return last, nil
-					}
-				}
-			}
-		}
-		return last, nil
-	case "match":
-		subj, err := evalExpr(ctx, sess, g, funcs, *expr.Cond, env, futures, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		for _, arm := range expr.Arms {
-			if arm.Pattern == "_" || arm.Pattern == asString(subj) {
-				local := cloneMap(env)
-				if arm.Bind != "" {
-					local[arm.Bind] = subj
-				}
-				return evalExpr(ctx, sess, g, funcs, arm.Body, local, futures, depth+1)
-			}
-		}
-		return nil, nil
-	default:
-		return nil, nil
-	}
-}
-
 func (s *runSession) tryNestedEffectCall(ctx context.Context, g ir.IRGraph, symbol string, args []any, env, futures map[string]any) (any, bool, error) {
 	if subG, ok := s.graphsBy[symbol]; ok {
 		subParams := make(map[string]any, len(subG.Params))
@@ -1173,7 +1142,7 @@ func (s *runSession) tryNestedEffectCall(ctx context.Context, g ir.IRGraph, symb
 		accepted = []string{"fs.read", "fs"}
 	case "fs.write":
 		accepted = []string{"fs.write", "fs"}
-	case "memory.read":
+	case "memory.read", "memory.list":
 		accepted = []string{"memory.read", "memory"}
 	case "memory.write":
 		accepted = []string{"memory.write", "memory"}
@@ -1194,7 +1163,7 @@ func (s *runSession) tryNestedEffectCall(ctx context.Context, g ir.IRGraph, symb
 			break
 		}
 	}
-	nodeID := fmt.Sprintf("nested_%s_%d", symbol, len(s.leases)+1)
+	nodeID := fmt.Sprintf("nested_%s_%d", symbol, s.nestedSeq.Add(1))
 	if capName != "" {
 		lease, err := s.issueLease(nodeID, capName, args)
 		if err != nil {
@@ -1215,277 +1184,6 @@ func (s *runSession) tryNestedEffectCall(ctx context.Context, g ir.IRGraph, symb
 		s.recordFinding(n, args, out)
 	}
 	return out, true, err
-}
-
-func evalPureFunction(funcs map[string]ir.IRFunction, fn ir.IRFunction, args []any, depth int) (any, error) {
-	if depth > 64 {
-		return nil, errors.New("pure function call depth exceeded")
-	}
-	local := make(map[string]any, len(fn.Params))
-	for i, p := range fn.Params {
-		if i < len(args) {
-			local[p.Name] = args[i]
-		}
-	}
-	var last any
-	for _, st := range fn.Body {
-		switch st.Kind {
-		case "let":
-			v, err := evalExpr(context.Background(), nil, nil, funcs, *st.Expr, local, nil, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			local[st.Name] = v
-			last = v
-		case "return", "expr":
-			if st.Expr != nil {
-				v, err := evalExpr(context.Background(), nil, nil, funcs, *st.Expr, local, nil, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				last = v
-				if st.Kind == "return" {
-					return last, nil
-				}
-			}
-		}
-	}
-	return last, nil
-}
-
-func callPureOrBuiltin(funcs map[string]ir.IRFunction, name string, args []any, depth int) (any, error) {
-	switch name {
-	case "len":
-		if len(args) == 0 || args[0] == nil {
-			return int64(0), nil
-		}
-		switch v := args[0].(type) {
-		case string:
-			return int64(len(v)), nil
-		case []any:
-			return int64(len(v)), nil
-		case []string:
-			return int64(len(v)), nil
-		case map[string]any:
-			return int64(len(v)), nil
-		}
-		return int64(0), nil
-	case "str":
-		if len(args) == 0 {
-			return "", nil
-		}
-		return asString(args[0]), nil
-	case "int":
-		if len(args) == 0 {
-			return int64(0), nil
-		}
-		if iv, ok := asInt64(args[0]); ok {
-			return iv, nil
-		}
-		iv, _ := strconv.ParseInt(asString(args[0]), 10, 64)
-		return iv, nil
-	case "float":
-		if len(args) == 0 {
-			return 0.0, nil
-		}
-		return asFloat64(args[0]), nil
-	case "join":
-		if len(args) < 2 {
-			return "", nil
-		}
-		sep := asString(args[1])
-		if arr, ok := args[0].([]any); ok {
-			parts := make([]string, len(arr))
-			for i, x := range arr {
-				parts[i] = asString(x)
-			}
-			return strings.Join(parts, sep), nil
-		}
-		return asString(args[0]), nil
-	case "contains":
-		if len(args) < 2 {
-			return false, nil
-		}
-		return strings.Contains(asString(args[0]), asString(args[1])), nil
-	case "json_encode":
-		if len(args) == 0 {
-			return "null", nil
-		}
-		raw, err := json.Marshal(args[0])
-		return string(raw), err
-	case "json_decode":
-		if len(args) == 0 {
-			return nil, nil
-		}
-		var out any
-		dec := json.NewDecoder(bytes.NewBufferString(asString(args[0])))
-		dec.UseNumber()
-		err := dec.Decode(&out)
-		return out, err
-	case "unique":
-		if len(args) == 0 {
-			return []any{}, nil
-		}
-		if arr, ok := args[0].([]any); ok {
-			seen := map[string]bool{}
-			var out []any
-			for _, x := range arr {
-				k := asString(x)
-				if !seen[k] {
-					seen[k] = true
-					out = append(out, x)
-				}
-			}
-			return out, nil
-		}
-		return args[0], nil
-	}
-	if fn, ok := funcs[name]; ok {
-		return evalPureFunction(funcs, fn, args, depth+1)
-	}
-	return nil, fmt.Errorf("unknown pure function %q", name)
-}
-
-func evalBinary(op string, l, r any) any {
-	switch op {
-	case "+":
-		if _, isStr := l.(string); isStr {
-			return asString(l) + asString(r)
-		}
-		if _, isStr := r.(string); isStr {
-			return asString(l) + asString(r)
-		}
-		if li, lok := asInt64(l); lok {
-			if ri, rok := asInt64(r); rok {
-				return li + ri
-			}
-		}
-		return asFloat64(l) + asFloat64(r)
-	case "-":
-		if li, lok := asInt64(l); lok {
-			if ri, rok := asInt64(r); rok {
-				return li - ri
-			}
-		}
-		return asFloat64(l) - asFloat64(r)
-	case "*":
-		if li, lok := asInt64(l); lok {
-			if ri, rok := asInt64(r); rok {
-				return li * ri
-			}
-		}
-		return asFloat64(l) * asFloat64(r)
-	case "/":
-		rf := asFloat64(r)
-		if rf == 0 {
-			return 0
-		}
-		if li, lok := asInt64(l); lok {
-			if ri, rok := asInt64(r); rok && ri != 0 {
-				return li / ri
-			}
-		}
-		return asFloat64(l) / rf
-	case "==":
-		return asString(l) == asString(r)
-	case "!=":
-		return asString(l) != asString(r)
-	case "<":
-		return asFloat64(l) < asFloat64(r)
-	case "<=":
-		return asFloat64(l) <= asFloat64(r)
-	case ">":
-		return asFloat64(l) > asFloat64(r)
-	case ">=":
-		return asFloat64(l) >= asFloat64(r)
-	case "&&", "and":
-		return asBool(l) && asBool(r)
-	case "||", "or":
-		return asBool(l) || asBool(r)
-	default:
-		return nil
-	}
-}
-
-func lookupField(val any, field string) any {
-	if m, ok := val.(map[string]any); ok {
-		return m[field]
-	}
-	return nil
-}
-
-func asString(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return ""
-	case string:
-		return x
-	case bool:
-		return strconv.FormatBool(x)
-	case int:
-		return strconv.Itoa(x)
-	case int64:
-		return strconv.FormatInt(x, 10)
-	case float64:
-		return strconv.FormatFloat(x, 'g', -1, 64)
-	case json.Number:
-		return x.String()
-	default:
-		b, _ := json.Marshal(x)
-		return string(b)
-	}
-}
-
-func asBool(v any) bool {
-	switch x := v.(type) {
-	case nil:
-		return false
-	case bool:
-		return x
-	case int:
-		return x != 0
-	case int64:
-		return x != 0
-	case float64:
-		return x != 0
-	case string:
-		return x != ""
-	default:
-		return true
-	}
-}
-
-func asInt64(v any) (int64, bool) {
-	switch x := v.(type) {
-	case int:
-		return int64(x), true
-	case int64:
-		return x, true
-	case json.Number:
-		iv, err := x.Int64()
-		return iv, err == nil
-	default:
-		return 0, false
-	}
-}
-
-func asFloat64(v any) float64 {
-	switch x := v.(type) {
-	case int:
-		return float64(x)
-	case int64:
-		return float64(x)
-	case float64:
-		return x
-	case json.Number:
-		f, _ := x.Float64()
-		return f
-	case string:
-		f, _ := strconv.ParseFloat(x, 64)
-		return f
-	default:
-		return 0
-	}
 }
 
 func estimateOpCost(op, symbol string) float64 {

@@ -1,0 +1,27 @@
+module std.text
+
+pub fn non_empty(s: Str) -> Bool {
+  len(trim(s)) > 0
+}
+
+pub fn quote(s: Str) -> Str {
+  "\"" + s + "\""
+}
+
+pub fn bullet_list(items: List<Str>) -> Str {
+  let formatted = items |> map(it => "- " + trim(it))
+  join(formatted, "\n")
+}
+
+pub fn csv_row(cols: List<Str>) -> Str {
+  let clean = cols |> map(c => replace(trim(c), ",", " "))
+  join(clean, ",")
+}
+
+test "std.text formatting helpers" {
+  assert(non_empty("  dyadic  "))
+  assert(!non_empty("   "))
+  assert_eq(quote("ir"), "\"ir\"")
+  assert_eq(bullet_list([" alpha", "beta "]), "- alpha\n- beta")
+  assert_eq(csv_row(["a,b", "c"]), "a b,c")
+}

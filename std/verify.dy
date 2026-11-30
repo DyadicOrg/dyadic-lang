@@ -1,0 +1,19 @@
+module std.verify
+
+pub fn require_non_empty(raw: Tainted<Str>) -> Str {
+  let s = verify(raw)
+  if len(trim(s)) == 0 {
+    ""
+  } else {
+    trim(s)
+  }
+}
+
+pub fn digest_tag(clean: Str) -> Str {
+  slice(sha256(clean), 0, 12)
+}
+
+test "std.verify sanitization and digest" {
+  let clean = digest_tag("dyadic")
+  assert_eq(len(clean), 12)
+}
