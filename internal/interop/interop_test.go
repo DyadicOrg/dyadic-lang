@@ -1,7 +1,11 @@
 package interop
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -56,5 +60,46 @@ workflow fetch(url: Str) -> Tainted<Str> with [WebRead] {
 	}
 	if len(rejected) != 1 || !strings.Contains(rejected[0], "fetch") {
 		t.Fatalf("expected fetch excluded from pure subset, got %v", rejected)
+	}
+}
+
+func TestSubmitPOGHTTPClient(t *testing.T) {
+	var gotAuth string
+	var gotPath string
+	var gotBody string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"run_id":"run_pog_123","status":"accepted"}`))
+	}))
+	defer srv.Close()
+
+	plan := &POGPlan{
+		Schema:    "dyadic.pog.plan/1",
+		Module:    "demo.submit",
+		Graph:     "main",
+		ReviewSHA: "abc123",
+		Nodes:     []POGNode{{ID: "step_1", Op: "const", ContentHash: "h1"}},
+	}
+
+	res, err := SubmitPOG(context.Background(), srv.URL, "secret-token", plan)
+	if err != nil {
+		t.Fatalf("SubmitPOG failed: %v", err)
+	}
+	if gotPath != "/v1/pog" {
+		t.Fatalf("expected /v1/pog request path, got %q", gotPath)
+	}
+	if gotAuth != "Bearer secret-token" {
+		t.Fatalf("expected Bearer auth header, got %q", gotAuth)
+	}
+	if !strings.Contains(gotBody, `"dyadic.pog.plan/1"`) {
+		t.Fatalf("expected serialized plan in body, got %s", gotBody)
+	}
+	if res["run_id"] != "run_pog_123" || res["status"] != "accepted" {
+		t.Fatalf("unexpected decoded server response: %+v", res)
 	}
 }

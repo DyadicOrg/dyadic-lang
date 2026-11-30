@@ -198,4 +198,12 @@ func TestRepoExamplesCompileRunAndVerify(t *testing.T) {
 	if code := runCLI([]string{"disasm", wasmDir}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "fn fib(n):") {
 		t.Fatalf("disasm failed (%d): %s %s", code, out.String(), errBuf.String())
 	}
+
+	// Build std/math.dy directly to WebAssembly 1.0 target
+	mathWasm := filepath.Join(tmp, "std_math.wasm")
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"build", "--target", "wasm", "-o", mathWasm, filepath.Join(root, "std", "math.dy")}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("std/math.dy wasm build failed (%d): %s", code, errBuf.String())
+	}
 }

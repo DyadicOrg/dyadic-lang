@@ -3,7 +3,12 @@
 package interop
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 
 	"github.com/DyadicOrg/dyadic-lang/internal/ir"
@@ -192,4 +197,54 @@ func CheckMatrixSubset(mod *ir.IRModule) (pure []string, rejected []string) {
 		}
 	}
 	return pure, rejected
+}
+
+// SubmitPOG posts a compiled /v1/pog execution plan to a Dyadic Server endpoint.
+func SubmitPOG(ctx context.Context, endpoint, bearerToken string, plan *POGPlan) (map[string]any, error) {
+	if plan == nil {
+		return nil, fmt.Errorf("nil POG plan")
+	}
+	base := strings.TrimSpace(endpoint)
+	if base == "" {
+		return nil, fmt.Errorf("server endpoint URL is required")
+	}
+	targetURL := strings.TrimRight(base, "/")
+	if !strings.HasSuffix(targetURL, "/v1/pog") {
+		targetURL += "/v1/pog"
+	}
+
+	payload, err := json.Marshal(plan)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(bearerToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("POST %s returned HTTP %d: %s", targetURL, resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return map[string]any{"status": resp.StatusCode}, nil
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return nil, fmt.Errorf("decode /v1/pog response: %w", err)
+	}
+	return decoded, nil
 }

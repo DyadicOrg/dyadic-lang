@@ -77,6 +77,8 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 		return 0
+	case "repl":
+		return cmdREPL(rest, stdin, stdout, stderr)
 	case "fmt":
 		return cmdFmt(rest, stdout, stderr)
 	case "init":
@@ -106,6 +108,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  export-pog    Export an IR graph as a Dyadic Server /v1/pog JSON plan")
 	fmt.Fprintln(w, "  matrix-check  Inspect functions compatible with pure deterministic Matrix (.dm)")
 	fmt.Fprintln(w, "  lsp           Run Language Server Protocol over stdio")
+	fmt.Fprintln(w, "  repl          Start an interactive Dyadic evaluation and type/bytecode shell")
 	fmt.Fprintln(w, "  fmt           Format Dyadic source files consistently")
 	fmt.Fprintln(w, "  init          Scaffold a new Dyadic project")
 	fmt.Fprintln(w, "  version       Show toolchain and schema versions")
@@ -484,6 +487,8 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	bundleOut := fs.String("bundle", "", "write Black Box dyadic.blackbox.bundle/1 JSON to path")
 	traceOut := fs.String("trace", "", "write ExecutionResult trace JSON to path for replay")
 	memPath := fs.String("memory", "", "path to persistent scoped memory store JSON")
+	ledgerPath := fs.String("ledger", "", "path to durable idempotency ledger JSON")
+	idemKey := fs.String("idempotency-key", "", "idempotency cursor key scoped into ledger entries")
 	approve := fs.Bool("approve", false, "approve explicit approval gates and ask capabilities")
 	allowNet := fs.Bool("net", false, "allow live outbound HTTP on allowlisted capability hosts")
 	jsonOut := fs.Bool("json", false, "emit structured JSON result instead of summary text")
@@ -503,11 +508,13 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	res, err := runtime.Run(context.Background(), mod, *graphName, params, runtime.Options{
-		SandboxDir:   *sandboxDir,
-		MemoryPath:   *memPath,
-		Stdout:       stdout,
-		AllowNetwork: *allowNet,
-		AutoApprove:  *approve,
+		SandboxDir:     *sandboxDir,
+		MemoryPath:     *memPath,
+		LedgerPath:     *ledgerPath,
+		IdempotencyKey: *idemKey,
+		Stdout:         stdout,
+		AllowNetwork:   *allowNet,
+		AutoApprove:    *approve,
 	})
 	if res != nil && *bundleOut != "" && res.Bundle != nil {
 		raw, _ := json.MarshalIndent(res.Bundle, "", "  ")
@@ -679,6 +686,8 @@ func cmdExportPOG(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	graphName := fs.String("graph", "", "graph name")
 	outPath := fs.String("o", "", "output JSON file (defaults to stdout)")
+	submitURL := fs.String("submit", "", "submit exported plan to Dyadic Server endpoint (/v1/pog)")
+	token := fs.String("token", "", "bearer token for --submit (defaults to DYADIC_SERVER_TOKEN)")
 	var params paramFlags
 	fs.Var(&params, "param", "parameter key=value (repeatable)")
 	if err := parseFlags(fs, args); err != nil {
@@ -697,6 +706,20 @@ func cmdExportPOG(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
 		return 1
+	}
+	if *submitURL != "" {
+		bearer := *token
+		if bearer == "" {
+			bearer = os.Getenv("DYADIC_SERVER_TOKEN")
+		}
+		resp, err := interop.SubmitPOG(context.Background(), *submitURL, bearer, plan)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		rawResp, _ := json.MarshalIndent(resp, "", "  ")
+		_, _ = stdout.Write(append(rawResp, '\n'))
+		return 0
 	}
 	raw, err := json.MarshalIndent(plan, "", "  ")
 	if err != nil {

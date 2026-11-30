@@ -30,7 +30,8 @@ jobs:
           ./dyadic test examples/hello
           ./dyadic test examples/research-agent
           ./dyadic test examples/wasm-math
-          ./dyadic fmt --check examples
+          ./dyadic fmt --check examples std
+          ./dyadic build std/math.dy --target wasm -o /tmp/std_math.wasm
           ./dyadic check examples/hello
           ./dyadic build examples/hello -o /tmp/hello.dyc
           ./dyadic run /tmp/hello.dyc --bundle /tmp/hello.bundle.json
