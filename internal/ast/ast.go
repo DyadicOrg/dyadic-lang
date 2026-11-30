@@ -1,0 +1,338 @@
+// Package ast defines typed abstract syntax nodes for Dyadic source files.
+package ast
+
+import (
+	"github.com/DyadicOrg/dyadic-lang/internal/lexer"
+	"github.com/DyadicOrg/dyadic-lang/internal/project"
+)
+
+type TypeRef struct {
+	Name   string     `json:"name"`
+	Args   []TypeRef  `json:"args,omitempty"`
+	Fields []Field    `json:"fields,omitempty"`
+	Span   lexer.Span `json:"span"`
+}
+
+type Field struct {
+	Name string     `json:"name"`
+	Type TypeRef    `json:"type"`
+	Span lexer.Span `json:"span"`
+}
+
+type Param struct {
+	Name string     `json:"name"`
+	Type TypeRef    `json:"type"`
+	Span lexer.Span `json:"span"`
+}
+
+type EnumVariant struct {
+	Name   string     `json:"name"`
+	Fields []TypeRef  `json:"fields,omitempty"`
+	Span   lexer.Span `json:"span"`
+}
+
+type BudgetSpec struct {
+	Name        string     `json:"name,omitempty"`
+	Calls       int        `json:"calls,omitempty"`
+	Nodes       int        `json:"nodes,omitempty"`
+	Concurrency int        `json:"concurrency,omitempty"`
+	CostUSD     float64    `json:"cost_usd,omitempty"`
+	HasCost     bool       `json:"has_cost,omitempty"`
+	WallMS      int64      `json:"wall_ms,omitempty"`
+	Ref         string     `json:"ref,omitempty"`
+	Span        lexer.Span `json:"span"`
+}
+
+type Modifiers struct {
+	When      Expr   `json:"when,omitempty"`
+	Retry     int    `json:"retry,omitempty"`
+	BackoffMS int64  `json:"backoff_ms,omitempty"`
+	TimeoutMS int64  `json:"timeout_ms,omitempty"`
+	OnFailure string `json:"on_failure,omitempty"` // stop | continue
+}
+
+type Decl interface {
+	declNode()
+	GetSpan() lexer.Span
+}
+
+type ModuleFile struct {
+	Path    string           `json:"path"`
+	Kind    project.FileKind `json:"kind"`
+	Module  string           `json:"module,omitempty"`
+	System  string           `json:"system,omitempty"`
+	Package *PackageHeader   `json:"package,omitempty"`
+	Imports []ImportDecl     `json:"imports,omitempty"`
+	Decls   []Decl           `json:"decls,omitempty"`
+	Rules   []PolicyRule     `json:"rules,omitempty"`
+	Mode    string           `json:"mode,omitempty"`
+	Audit   string           `json:"audit,omitempty"`
+}
+
+type PackageHeader struct {
+	Name     string     `json:"name"`
+	Version  string     `json:"version"`
+	Requires []string   `json:"requires,omitempty"`
+	Span     lexer.Span `json:"span"`
+}
+
+type ImportDecl struct {
+	Path string     `json:"path"`
+	Span lexer.Span `json:"span"`
+}
+
+type PolicyRule struct {
+	Effect string     `json:"effect"` // allow | ask | deny
+	Target string     `json:"target"`
+	Span   lexer.Span `json:"span"`
+}
+
+type TypeDecl struct {
+	Pub   bool       `json:"pub"`
+	Name  string     `json:"name"`
+	Alias TypeRef    `json:"alias"`
+	Span  lexer.Span `json:"span"`
+}
+
+func (d *TypeDecl) declNode()           {}
+func (d *TypeDecl) GetSpan() lexer.Span { return d.Span }
+
+type EnumDecl struct {
+	Pub      bool          `json:"pub"`
+	Name     string        `json:"name"`
+	Variants []EnumVariant `json:"variants"`
+	Span     lexer.Span    `json:"span"`
+}
+
+func (d *EnumDecl) declNode()           {}
+func (d *EnumDecl) GetSpan() lexer.Span { return d.Span }
+
+type CapDecl struct {
+	Pub    bool       `json:"pub"`
+	Name   string     `json:"name"`
+	Effect string     `json:"effect"`
+	Risk   string     `json:"risk"` // read | safe | mutate | danger
+	Hosts  []string   `json:"hosts,omitempty"`
+	Paths  []string   `json:"paths,omitempty"`
+	Span   lexer.Span `json:"span"`
+}
+
+func (d *CapDecl) declNode()           {}
+func (d *CapDecl) GetSpan() lexer.Span { return d.Span }
+
+type RoleDecl struct {
+	Pub      bool       `json:"pub"`
+	Name     string     `json:"name"`
+	Model    string     `json:"model"`
+	Fallback []string   `json:"fallback,omitempty"`
+	FreeOnly bool       `json:"free_only,omitempty"`
+	Span     lexer.Span `json:"span"`
+}
+
+func (d *RoleDecl) declNode()           {}
+func (d *RoleDecl) GetSpan() lexer.Span { return d.Span }
+
+type AgentDecl struct {
+	Pub          bool       `json:"pub"`
+	Name         string     `json:"name"`
+	Role         string     `json:"role"`
+	Caps         []string   `json:"caps,omitempty"`
+	Instructions string     `json:"instructions,omitempty"`
+	Memory       bool       `json:"memory"`
+	Span         lexer.Span `json:"span"`
+}
+
+func (d *AgentDecl) declNode()           {}
+func (d *AgentDecl) GetSpan() lexer.Span { return d.Span }
+
+type BudgetDecl struct {
+	Pub  bool       `json:"pub"`
+	Spec BudgetSpec `json:"spec"`
+	Span lexer.Span `json:"span"`
+}
+
+func (d *BudgetDecl) declNode()           {}
+func (d *BudgetDecl) GetSpan() lexer.Span { return d.Span }
+
+type FuncDecl struct {
+	Pub          bool        `json:"pub"`
+	Effectful    bool        `json:"effectful"`
+	Speculatable bool        `json:"speculatable"`
+	Workflow     bool        `json:"workflow"`
+	Name         string      `json:"name"`
+	Params       []Param     `json:"params,omitempty"`
+	ReturnType   TypeRef     `json:"return_type"`
+	Caps         []string    `json:"caps,omitempty"`
+	Budget       *BudgetSpec `json:"budget,omitempty"`
+	Agents       []AgentDecl `json:"agents,omitempty"`
+	Body         []Stmt      `json:"body,omitempty"`
+	HasBody      bool        `json:"has_body"`
+	Span         lexer.Span  `json:"span"`
+}
+
+func (d *FuncDecl) declNode()           {}
+func (d *FuncDecl) GetSpan() lexer.Span { return d.Span }
+
+type Stmt interface {
+	stmtNode()
+	GetSpan() lexer.Span
+}
+
+type LetStmt struct {
+	Name  string     `json:"name"`
+	Value Expr       `json:"value"`
+	Mod   Modifiers  `json:"mod,omitempty"`
+	Span  lexer.Span `json:"span"`
+}
+
+func (s *LetStmt) stmtNode()           {}
+func (s *LetStmt) GetSpan() lexer.Span { return s.Span }
+
+type ReturnStmt struct {
+	Value Expr       `json:"value"`
+	Span  lexer.Span `json:"span"`
+}
+
+func (s *ReturnStmt) stmtNode()           {}
+func (s *ReturnStmt) GetSpan() lexer.Span { return s.Span }
+
+type RequireApprovalStmt struct {
+	Reason string     `json:"reason"`
+	Target string     `json:"target"`
+	Span   lexer.Span `json:"span"`
+}
+
+func (s *RequireApprovalStmt) stmtNode()           {}
+func (s *RequireApprovalStmt) GetSpan() lexer.Span { return s.Span }
+
+type ExprStmt struct {
+	Expr Expr       `json:"expr"`
+	Mod  Modifiers  `json:"mod,omitempty"`
+	Span lexer.Span `json:"span"`
+}
+
+func (s *ExprStmt) stmtNode()           {}
+func (s *ExprStmt) GetSpan() lexer.Span { return s.Span }
+
+type Expr interface {
+	exprNode()
+	GetSpan() lexer.Span
+}
+
+type LiteralExpr struct {
+	Kind  string     `json:"kind"` // int | float | string | bool | duration
+	Value any        `json:"value"`
+	Span  lexer.Span `json:"span"`
+}
+
+func (e *LiteralExpr) exprNode()           {}
+func (e *LiteralExpr) GetSpan() lexer.Span { return e.Span }
+
+type IdentExpr struct {
+	Name string     `json:"name"`
+	Span lexer.Span `json:"span"`
+}
+
+func (e *IdentExpr) exprNode()           {}
+func (e *IdentExpr) GetSpan() lexer.Span { return e.Span }
+
+type ListExpr struct {
+	Items []Expr     `json:"items"`
+	Span  lexer.Span `json:"span"`
+}
+
+func (e *ListExpr) exprNode()           {}
+func (e *ListExpr) GetSpan() lexer.Span { return e.Span }
+
+type StructFieldInit struct {
+	Name  string `json:"name"`
+	Value Expr   `json:"value"`
+}
+
+type StructExpr struct {
+	TypeName string            `json:"type_name"`
+	Fields   []StructFieldInit `json:"fields"`
+	Span     lexer.Span        `json:"span"`
+}
+
+func (e *StructExpr) exprNode()           {}
+func (e *StructExpr) GetSpan() lexer.Span { return e.Span }
+
+type UnaryExpr struct {
+	Op   string     `json:"op"`
+	Expr Expr       `json:"expr"`
+	Span lexer.Span `json:"span"`
+}
+
+func (e *UnaryExpr) exprNode()           {}
+func (e *UnaryExpr) GetSpan() lexer.Span { return e.Span }
+
+type BinaryExpr struct {
+	Op    string     `json:"op"`
+	Left  Expr       `json:"left"`
+	Right Expr       `json:"right"`
+	Span  lexer.Span `json:"span"`
+}
+
+func (e *BinaryExpr) exprNode()           {}
+func (e *BinaryExpr) GetSpan() lexer.Span { return e.Span }
+
+type FieldExpr struct {
+	Target Expr       `json:"target"`
+	Field  string     `json:"field"`
+	Span   lexer.Span `json:"span"`
+}
+
+func (e *FieldExpr) exprNode()           {}
+func (e *FieldExpr) GetSpan() lexer.Span { return e.Span }
+
+type IndexExpr struct {
+	Target Expr       `json:"target"`
+	Index  Expr       `json:"index"`
+	Span   lexer.Span `json:"span"`
+}
+
+func (e *IndexExpr) exprNode()           {}
+func (e *IndexExpr) GetSpan() lexer.Span { return e.Span }
+
+type CallExpr struct {
+	Callee Expr       `json:"callee"`
+	Args   []Expr     `json:"args"`
+	Span   lexer.Span `json:"span"`
+}
+
+func (e *CallExpr) exprNode()           {}
+func (e *CallExpr) GetSpan() lexer.Span { return e.Span }
+
+type VerifyExpr struct {
+	Target Expr       `json:"target"`
+	Span   lexer.Span `json:"span"`
+}
+
+func (e *VerifyExpr) exprNode()           {}
+func (e *VerifyExpr) GetSpan() lexer.Span { return e.Span }
+
+type IfExpr struct {
+	Cond Expr       `json:"cond"`
+	Then []Stmt     `json:"then"`
+	Else []Stmt     `json:"else,omitempty"`
+	Span lexer.Span `json:"span"`
+}
+
+func (e *IfExpr) exprNode()           {}
+func (e *IfExpr) GetSpan() lexer.Span { return e.Span }
+
+type MatchArm struct {
+	Pattern string `json:"pattern"`
+	Bind    string `json:"bind,omitempty"`
+	Body    Expr   `json:"body"`
+}
+
+type MatchExpr struct {
+	Subject Expr       `json:"subject"`
+	Arms    []MatchArm `json:"arms"`
+	Span    lexer.Span `json:"span"`
+}
+
+func (e *MatchExpr) exprNode()           {}
+func (e *MatchExpr) GetSpan() lexer.Span { return e.Span }

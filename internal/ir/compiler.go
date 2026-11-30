@@ -1,0 +1,765 @@
+package ir
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/DyadicOrg/dyadic-lang/internal/ast"
+	"github.com/DyadicOrg/dyadic-lang/internal/blackbox"
+	"github.com/DyadicOrg/dyadic-lang/internal/lexer"
+	"github.com/DyadicOrg/dyadic-lang/internal/types"
+)
+
+// Compile lowers a type-checked Program into a deterministic dyadic.ir/1 module.
+func Compile(prog *types.Program) (*IRModule, error) {
+	if prog == nil {
+		return nil, fmt.Errorf("cannot compile nil program")
+	}
+
+	modName := resolveModuleName(prog)
+	artifactKind, entrypoint := classifyArtifact(prog)
+
+	mod := &IRModule{
+		Schema:       SchemaVersion,
+		Module:       modName,
+		ArtifactKind: artifactKind,
+		Entrypoint:   entrypoint,
+		SystemMode:   prog.SystemMode,
+		SystemAudit:  prog.SystemAudit,
+		SourceSHA256: computeSourceHash(prog),
+	}
+
+	for _, r := range prog.Rules {
+		mod.Rules = append(mod.Rules, IRRule{Effect: r.Effect, Target: r.Target})
+	}
+
+	capNames := sortedKeys(prog.Caps)
+	for _, k := range capNames {
+		c := prog.Caps[k]
+		mod.Capabilities = append(mod.Capabilities, IRCap{
+			Name:   c.Name,
+			Effect: c.Effect,
+			Risk:   c.Risk,
+			Hosts:  append([]string(nil), c.Hosts...),
+			Paths:  append([]string(nil), c.Paths...),
+		})
+	}
+
+	for _, k := range sortedKeys(prog.Roles) {
+		r := prog.Roles[k]
+		mod.Roles = append(mod.Roles, IRRole{
+			Name:     r.Name,
+			Model:    r.Model,
+			Fallback: append([]string(nil), r.Fallback...),
+			FreeOnly: r.FreeOnly,
+		})
+	}
+
+	for _, k := range sortedKeys(prog.Agents) {
+		a := prog.Agents[k]
+		mod.Agents = append(mod.Agents, convertAgent(a))
+	}
+
+	for _, k := range sortedKeys(prog.Budgets) {
+		b := prog.Budgets[k]
+		mod.Budgets = append(mod.Budgets, convertBudget(b.Spec, k))
+	}
+
+	seenFuncs := make(map[string]bool)
+	for _, mf := range prog.Files {
+		for _, decl := range mf.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			canonical := prog.Functions[fn.Name]
+			if canonical == nil || seenFuncs[fn.Name] {
+				continue
+			}
+			if !fn.HasBody && canonical != fn {
+				continue
+			}
+			seenFuncs[fn.Name] = true
+
+			mod.Functions = append(mod.Functions, compileFunction(canonical))
+			if canonical.HasBody && (canonical.Workflow || canonical.Effectful) {
+				g, err := compileGraph(prog, canonical)
+				if err != nil {
+					return nil, err
+				}
+				mod.Graphs = append(mod.Graphs, g)
+			}
+		}
+	}
+
+	reviewPayload := map[string]any{
+		"module":       mod.Module,
+		"capabilities": mod.Capabilities,
+		"roles":        mod.Roles,
+		"agents":       mod.Agents,
+		"budgets":      mod.Budgets,
+		"rules":        mod.Rules,
+		"graphs":       mod.Graphs,
+	}
+	canon, err := blackbox.Canonicalize(reviewPayload)
+	if err != nil {
+		return nil, fmt.Errorf("compute review sha256: %w", err)
+	}
+	sum := sha256.Sum256(canon)
+	mod.ReviewSHA256 = hex.EncodeToString(sum[:])
+
+	return mod, nil
+}
+
+func resolveModuleName(prog *types.Program) string {
+	for _, mf := range prog.Files {
+		if mf.Module != "" {
+			return mf.Module
+		}
+		if mf.Package != nil && mf.Package.Name != "" {
+			return mf.Package.Name
+		}
+	}
+	if prog.Workspace != nil && prog.Workspace.Manifest.Package.Name != "" {
+		return prog.Workspace.Manifest.Package.Name
+	}
+	return "main"
+}
+
+func classifyArtifact(prog *types.Program) (string, string) {
+	if prog.Workspace != nil && prog.Workspace.Manifest.Package.Entrypoint != "" {
+		return "program", prog.Workspace.Manifest.Package.Entrypoint
+	}
+	if _, hasMain := prog.Functions["main"]; hasMain {
+		return "program", "main"
+	}
+	hasBody := false
+	hasWorkflow := false
+	firstRun := ""
+	for _, mf := range prog.Files {
+		for _, decl := range mf.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.HasBody {
+				hasBody = true
+				if firstRun == "" && (fn.Workflow || fn.Effectful) {
+					firstRun = fn.Name
+				}
+				if fn.Workflow {
+					hasWorkflow = true
+				}
+			}
+		}
+	}
+	if !hasBody {
+		return "library", ""
+	}
+	if hasWorkflow {
+		return "workflow", firstRun
+	}
+	return "program", firstRun
+}
+
+func computeSourceHash(prog *types.Program) string {
+	h := sha256.New()
+	if prog.Workspace != nil {
+		for _, sf := range prog.Workspace.Files {
+			h.Write([]byte(sf.RelPath))
+			h.Write([]byte{0})
+			normalized := strings.ReplaceAll(string(sf.Content), "\r\n", "\n")
+			h.Write([]byte(normalized))
+			h.Write([]byte{0})
+		}
+	} else {
+		for _, mf := range prog.Files {
+			h.Write([]byte(mf.Path))
+			h.Write([]byte{0})
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func compileFunction(fn *ast.FuncDecl) IRFunction {
+	out := IRFunction{
+		Name:         fn.Name,
+		Pub:          fn.Pub,
+		Effectful:    fn.Effectful,
+		Speculatable: fn.Speculatable,
+		ReturnType:   formatTypeRef(fn.ReturnType),
+		Caps:         append([]string(nil), fn.Caps...),
+	}
+	for _, p := range fn.Params {
+		out.Params = append(out.Params, IRParam{
+			Name: p.Name,
+			Type: formatTypeRef(p.Type),
+		})
+	}
+	for _, st := range fn.Body {
+		out.Body = append(out.Body, lowerStmt(st, nil, nil))
+	}
+	return out
+}
+
+type graphBuilder struct {
+	prog         *types.Program
+	fn           *ast.FuncDecl
+	boundNode    map[string]string
+	usedIDs      map[string]int
+	lastApproval map[string]string
+	lastMutateID string
+	nodes        []IRNode
+	nodeByID     map[string]*IRNode
+}
+
+func compileGraph(prog *types.Program, fn *ast.FuncDecl) (IRGraph, error) {
+	b := &graphBuilder{
+		prog:         prog,
+		fn:           fn,
+		boundNode:    make(map[string]string),
+		usedIDs:      make(map[string]int),
+		lastApproval: make(map[string]string),
+		nodeByID:     make(map[string]*IRNode),
+	}
+
+	budget := resolveGraphBudget(prog, fn)
+	g := IRGraph{
+		Name:       fn.Name,
+		Workflow:   fn.Workflow,
+		ReturnType: formatTypeRef(fn.ReturnType),
+		Caps:       append([]string(nil), fn.Caps...),
+		Budget:     budget,
+	}
+	for _, p := range fn.Params {
+		g.Params = append(g.Params, IRParam{
+			Name: p.Name,
+			Type: formatTypeRef(p.Type),
+		})
+	}
+	for _, ag := range fn.Agents {
+		g.Agents = append(g.Agents, convertAgent(&ag))
+	}
+
+	for _, st := range fn.Body {
+		switch s := st.(type) {
+		case *ast.LetStmt:
+			id := b.allocID(s.Name)
+			node := b.buildExprNode(id, s.Name, s.Value, s.Mod, s.Span)
+			b.addNode(node)
+			b.boundNode[s.Name] = id
+			g.ResultNode = id
+
+		case *ast.RequireApprovalStmt:
+			id := b.allocID("approve_" + s.Target)
+			deps := []string{}
+			if b.lastMutateID != "" {
+				deps = append(deps, b.lastMutateID)
+			}
+			risk := "mutate"
+			if c, ok := prog.Caps[s.Target]; ok {
+				risk = c.Risk
+			}
+			node := IRNode{
+				ID:         id,
+				Op:         "approval_gate",
+				Symbol:     s.Target,
+				Capability: s.Target,
+				Risk:       risk,
+				Inputs:     []IRExpr{{Kind: "lit", LitKind: "string", Value: s.Reason}},
+				DependsOn:  deps,
+				Span:       s.Span,
+			}
+			b.addNode(node)
+			b.lastApproval[s.Target] = id
+			b.lastMutateID = id
+			g.ResultNode = id
+
+		case *ast.ReturnStmt:
+			if s.Value == nil {
+				continue
+			}
+			if ident, ok := s.Value.(*ast.IdentExpr); ok {
+				if existing, bound := b.boundNode[ident.Name]; bound {
+					g.ResultNode = existing
+					continue
+				}
+			}
+			id := b.allocID("return")
+			node := b.buildExprNode(id, "", s.Value, ast.Modifiers{}, s.Span)
+			if node.Op == "const" || node.Op == "pure_call" {
+				node.Op = "return"
+			}
+			b.addNode(node)
+			g.ResultNode = id
+
+		case *ast.ExprStmt:
+			id := b.allocID(slugForExpr(s.Expr))
+			node := b.buildExprNode(id, "", s.Expr, s.Mod, s.Span)
+			b.addNode(node)
+			g.ResultNode = id
+		}
+	}
+
+	if budget.Nodes > 0 && len(b.nodes) > budget.Nodes {
+		return IRGraph{}, fmt.Errorf("%s: graph %q has %d nodes, exceeding budget limit %d",
+			fn.Span, fn.Name, len(b.nodes), budget.Nodes)
+	}
+	if prog.Workspace != nil && prog.Workspace.Manifest.Build.MaxNodes > 0 && len(b.nodes) > prog.Workspace.Manifest.Build.MaxNodes {
+		return IRGraph{}, fmt.Errorf("%s: graph %q has %d nodes, exceeding workspace build max_nodes %d",
+			fn.Span, fn.Name, len(b.nodes), prog.Workspace.Manifest.Build.MaxNodes)
+	}
+
+	order, err := topoSortNodes(b.nodes)
+	if err != nil {
+		return IRGraph{}, fmt.Errorf("%s: graph %q: %w", fn.Span, fn.Name, err)
+	}
+
+	hashByID := make(map[string]string, len(b.nodes))
+	for _, idx := range order {
+		n := &b.nodes[idx]
+		depHashes := make(map[string]string, len(n.DependsOn))
+		for _, depID := range n.DependsOn {
+			depHashes[depID] = hashByID[depID]
+		}
+		hPayload := map[string]any{
+			"op":                n.Op,
+			"symbol":            n.Symbol,
+			"capability":        n.Capability,
+			"risk":              n.Risk,
+			"speculatable":      n.Speculatable,
+			"tainted_output":    n.TaintedOutput,
+			"inputs":            n.Inputs,
+			"when":              n.When,
+			"depends_on":        n.DependsOn,
+			"depends_on_hashes": depHashes,
+			"retry":             n.Retry,
+			"backoff_ms":        n.BackoffMS,
+			"timeout_ms":        n.TimeoutMS,
+			"on_failure":        n.OnFailure,
+		}
+		canon, err := blackbox.Canonicalize(hPayload)
+		if err != nil {
+			return IRGraph{}, fmt.Errorf("hash node %s: %w", n.ID, err)
+		}
+		sum := sha256.Sum256(canon)
+		n.ContentHash = hex.EncodeToString(sum[:])
+		hashByID[n.ID] = n.ContentHash
+	}
+
+	g.Nodes = b.nodes
+	graphCanon, err := blackbox.Canonicalize(map[string]any{
+		"name":   g.Name,
+		"nodes":  g.Nodes,
+		"caps":   g.Caps,
+		"budget": g.Budget,
+		"agents": g.Agents,
+	})
+	if err != nil {
+		return IRGraph{}, err
+	}
+	gSum := sha256.Sum256(graphCanon)
+	g.ReviewSHA256 = hex.EncodeToString(gSum[:])
+	return g, nil
+}
+
+func (b *graphBuilder) buildExprNode(id, bind string, expr ast.Expr, mod ast.Modifiers, span lexer.Span) IRNode {
+	depsMap := make(map[string]bool)
+	lowered := lowerExpr(expr, b.boundNode, depsMap)
+
+	var whenExpr *IRExpr
+	if mod.When != nil {
+		w := lowerExpr(mod.When, b.boundNode, depsMap)
+		whenExpr = &w
+	}
+
+	op, symbol, capName, risk, speculatable, inputs := b.classifyNode(expr, lowered)
+
+	if capName != "" {
+		if approvalID, ok := b.lastApproval[capName]; ok {
+			depsMap[approvalID] = true
+		}
+	}
+	if b.lastMutateID != "" && (risk == "mutate" || risk == "danger" || op == "effect_call" || op == "speculate_read" || op == "agent_run") {
+		depsMap[b.lastMutateID] = true
+	}
+
+	tainted := false
+	if t, ok := b.prog.ExprTypes[expr]; ok && t.Tainted {
+		tainted = true
+	}
+
+	deps := make([]string, 0, len(depsMap))
+	for d := range depsMap {
+		deps = append(deps, d)
+	}
+	sort.Strings(deps)
+
+	node := IRNode{
+		ID:            id,
+		Bind:          bind,
+		Op:            op,
+		Symbol:        symbol,
+		Capability:    capName,
+		Risk:          risk,
+		Speculatable:  speculatable,
+		TaintedOutput: tainted,
+		Inputs:        inputs,
+		When:          whenExpr,
+		DependsOn:     deps,
+		Retry:         mod.Retry,
+		BackoffMS:     mod.BackoffMS,
+		TimeoutMS:     mod.TimeoutMS,
+		OnFailure:     mod.OnFailure,
+		Span:          span,
+	}
+
+	if risk == "mutate" || risk == "danger" {
+		b.lastMutateID = id
+	}
+	return node
+}
+
+func (b *graphBuilder) classifyNode(expr ast.Expr, lowered IRExpr) (op, symbol, capName, risk string, speculatable bool, inputs []IRExpr) {
+	if bin, ok := expr.(*ast.BinaryExpr); ok && bin.Op == "|>" {
+		if call, ok := bin.Right.(*ast.CallExpr); ok {
+			args := make([]ast.Expr, 0, 1+len(call.Args))
+			args = append(args, bin.Left)
+			args = append(args, call.Args...)
+			synth := &ast.CallExpr{Callee: call.Callee, Args: args, Span: call.Span}
+			if capDecl, exists := b.prog.CallCaps[call]; exists {
+				b.prog.CallCaps[synth] = capDecl
+			}
+			expr = synth
+			depsDummy := map[string]bool{}
+			lowered = lowerExpr(synth, b.boundNode, depsDummy)
+		}
+	}
+
+	switch e := expr.(type) {
+	case *ast.VerifyExpr:
+		return "verify_taint", "verify", "", "safe", false, []IRExpr{lowered}
+	case *ast.IfExpr:
+		return "branch", "if", "", "", false, []IRExpr{lowered}
+	case *ast.CallExpr:
+		name := callName(e.Callee)
+		capDecl := b.prog.CallCaps[e]
+		if capDecl != nil {
+			capName = capDecl.Name
+			risk = capDecl.Risk
+		}
+		if name == "agent.run" {
+			agName := ""
+			if len(e.Args) > 0 {
+				if id, ok := e.Args[0].(*ast.IdentExpr); ok {
+					agName = id.Name
+				}
+			}
+			if risk == "" {
+				risk = "safe"
+			}
+			return "agent_run", agName, capName, risk, false, lowered.Args
+		}
+		if capDecl != nil {
+			if capDecl.Risk == "read" {
+				return "speculate_read", name, capName, risk, true, lowered.Args
+			}
+			return "effect_call", name, capName, risk, false, lowered.Args
+		}
+		if target, ok := b.prog.Functions[name]; ok && (target.Effectful || target.Workflow) {
+			if target.Speculatable {
+				return "speculate_read", name, capName, "read", true, lowered.Args
+			}
+			return "effect_call", name, capName, risk, false, lowered.Args
+		}
+		return "pure_call", name, "", "", false, lowered.Args
+	case *ast.LiteralExpr:
+		return "const", "", "", "", false, []IRExpr{lowered}
+	default:
+		return "pure_call", "eval", "", "", false, []IRExpr{lowered}
+	}
+}
+
+func (b *graphBuilder) allocID(base string) string {
+	slug := sanitizeSlug(base)
+	b.usedIDs[slug]++
+	if b.usedIDs[slug] == 1 {
+		return slug
+	}
+	return fmt.Sprintf("%s_%d", slug, b.usedIDs[slug])
+}
+
+func (b *graphBuilder) addNode(n IRNode) {
+	b.nodes = append(b.nodes, n)
+	b.nodeByID[n.ID] = &b.nodes[len(b.nodes)-1]
+}
+
+func lowerStmt(st ast.Stmt, bound map[string]string, deps map[string]bool) IRStmt {
+	switch s := st.(type) {
+	case *ast.LetStmt:
+		e := lowerExpr(s.Value, bound, deps)
+		return IRStmt{Kind: "let", Name: s.Name, Expr: &e, Mod: lowerMod(s.Mod, bound, deps)}
+	case *ast.ReturnStmt:
+		var ep *IRExpr
+		if s.Value != nil {
+			e := lowerExpr(s.Value, bound, deps)
+			ep = &e
+		}
+		return IRStmt{Kind: "return", Expr: ep}
+	case *ast.RequireApprovalStmt:
+		return IRStmt{Kind: "require_approval", Reason: s.Reason, Target: s.Target}
+	case *ast.ExprStmt:
+		e := lowerExpr(s.Expr, bound, deps)
+		return IRStmt{Kind: "expr", Expr: &e, Mod: lowerMod(s.Mod, bound, deps)}
+	default:
+		return IRStmt{Kind: "expr"}
+	}
+}
+
+func lowerMod(m ast.Modifiers, bound map[string]string, deps map[string]bool) *IRMod {
+	if m.When == nil && m.Retry == 0 && m.BackoffMS == 0 && m.TimeoutMS == 0 && m.OnFailure == "" {
+		return nil
+	}
+	var w *IRExpr
+	if m.When != nil {
+		e := lowerExpr(m.When, bound, deps)
+		w = &e
+	}
+	return &IRMod{
+		When:      w,
+		Retry:     m.Retry,
+		BackoffMS: m.BackoffMS,
+		TimeoutMS: m.TimeoutMS,
+		OnFailure: m.OnFailure,
+	}
+}
+
+func lowerExpr(expr ast.Expr, bound map[string]string, deps map[string]bool) IRExpr {
+	if expr == nil {
+		return IRExpr{Kind: "lit", LitKind: "bool", Value: true}
+	}
+	switch e := expr.(type) {
+	case *ast.LiteralExpr:
+		return IRExpr{Kind: "lit", LitKind: e.Kind, Value: e.Value}
+	case *ast.IdentExpr:
+		if bound != nil {
+			if nid, ok := bound[e.Name]; ok {
+				if deps != nil {
+					deps[nid] = true
+				}
+				return IRExpr{Kind: "future", Future: &FutureRef{Node: nid}}
+			}
+		}
+		return IRExpr{Kind: "var", Name: e.Name}
+	case *ast.ListExpr:
+		items := make([]IRExpr, len(e.Items))
+		for i, it := range e.Items {
+			items[i] = lowerExpr(it, bound, deps)
+		}
+		return IRExpr{Kind: "list", Args: items}
+	case *ast.StructExpr:
+		fields := make([]IRFieldInit, len(e.Fields))
+		for i, f := range e.Fields {
+			fields[i] = IRFieldInit{Name: f.Name, Value: lowerExpr(f.Value, bound, deps)}
+		}
+		return IRExpr{Kind: "struct", Name: e.TypeName, Fields: fields}
+	case *ast.UnaryExpr:
+		return IRExpr{Kind: "unary", Name: e.Op, Args: []IRExpr{lowerExpr(e.Expr, bound, deps)}}
+	case *ast.BinaryExpr:
+		if e.Op == "|>" {
+			if call, ok := e.Right.(*ast.CallExpr); ok {
+				args := make([]IRExpr, 0, 1+len(call.Args))
+				args = append(args, lowerExpr(e.Left, bound, deps))
+				for _, a := range call.Args {
+					args = append(args, lowerExpr(a, bound, deps))
+				}
+				return IRExpr{Kind: "call", Name: callName(call.Callee), Args: args}
+			}
+		}
+		return IRExpr{
+			Kind: "binary",
+			Name: e.Op,
+			Args: []IRExpr{lowerExpr(e.Left, bound, deps), lowerExpr(e.Right, bound, deps)},
+		}
+	case *ast.FieldExpr:
+		target := lowerExpr(e.Target, bound, deps)
+		if target.Kind == "future" && target.Future != nil && target.Future.Field == "" {
+			f := *target.Future
+			f.Field = e.Field
+			return IRExpr{Kind: "future", Future: &f}
+		}
+		return IRExpr{Kind: "field", Name: e.Field, Args: []IRExpr{target}}
+	case *ast.IndexExpr:
+		return IRExpr{Kind: "index", Args: []IRExpr{lowerExpr(e.Target, bound, deps), lowerExpr(e.Index, bound, deps)}}
+	case *ast.CallExpr:
+		args := make([]IRExpr, len(e.Args))
+		for i, a := range e.Args {
+			args[i] = lowerExpr(a, bound, deps)
+		}
+		return IRExpr{Kind: "call", Name: callName(e.Callee), Args: args}
+	case *ast.VerifyExpr:
+		return IRExpr{Kind: "verify", Args: []IRExpr{lowerExpr(e.Target, bound, deps)}}
+	case *ast.IfExpr:
+		cond := lowerExpr(e.Cond, bound, deps)
+		thenStmts := make([]IRStmt, len(e.Then))
+		for i, st := range e.Then {
+			thenStmts[i] = lowerStmt(st, bound, deps)
+		}
+		elseStmts := make([]IRStmt, len(e.Else))
+		for i, st := range e.Else {
+			elseStmts[i] = lowerStmt(st, bound, deps)
+		}
+		return IRExpr{Kind: "if", Cond: &cond, Then: thenStmts, Else: elseStmts}
+	case *ast.MatchExpr:
+		subj := lowerExpr(e.Subject, bound, deps)
+		arms := make([]IRMatchArm, len(e.Arms))
+		for i, arm := range e.Arms {
+			arms[i] = IRMatchArm{Pattern: arm.Pattern, Bind: arm.Bind, Body: lowerExpr(arm.Body, bound, deps)}
+		}
+		return IRExpr{Kind: "match", Cond: &subj, Arms: arms}
+	default:
+		return IRExpr{Kind: "lit", LitKind: "bool", Value: false}
+	}
+}
+
+func topoSortNodes(nodes []IRNode) ([]int, error) {
+	idxByID := make(map[string]int, len(nodes))
+	for i, n := range nodes {
+		idxByID[n.ID] = i
+	}
+	inDegree := make([]int, len(nodes))
+	children := make([][]int, len(nodes))
+	for i, n := range nodes {
+		for _, depID := range n.DependsOn {
+			depIdx, ok := idxByID[depID]
+			if !ok {
+				return nil, fmt.Errorf("node %q depends on unknown node %q", n.ID, depID)
+			}
+			inDegree[i]++
+			children[depIdx] = append(children[depIdx], i)
+		}
+	}
+	queue := make([]int, 0, len(nodes))
+	for i, deg := range inDegree {
+		if deg == 0 {
+			queue = append(queue, i)
+		}
+	}
+	order := make([]int, 0, len(nodes))
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		order = append(order, cur)
+		for _, ch := range children[cur] {
+			inDegree[ch]--
+			if inDegree[ch] == 0 {
+				queue = append(queue, ch)
+			}
+		}
+	}
+	if len(order) != len(nodes) {
+		return nil, fmt.Errorf("cycle detected in operation graph")
+	}
+	return order, nil
+}
+
+func resolveGraphBudget(prog *types.Program, fn *ast.FuncDecl) IRBudget {
+	if fn.Budget != nil {
+		if fn.Budget.Ref != "" {
+			if b, ok := prog.Budgets[fn.Budget.Ref]; ok {
+				return convertBudget(b.Spec, fn.Budget.Ref)
+			}
+		}
+		return convertBudget(*fn.Budget, fn.Name)
+	}
+	if b, ok := prog.Budgets["default"]; ok {
+		return convertBudget(b.Spec, "default")
+	}
+	return IRBudget{Name: "default", Calls: 32, Nodes: 128, Concurrency: 4}
+}
+
+func convertAgent(a *ast.AgentDecl) IRAgent {
+	return IRAgent{
+		Name:         a.Name,
+		Role:         strings.TrimPrefix(a.Role, "role."),
+		Caps:         append([]string(nil), a.Caps...),
+		Instructions: a.Instructions,
+		Memory:       a.Memory,
+	}
+}
+
+func convertBudget(s ast.BudgetSpec, name string) IRBudget {
+	if s.Name != "" {
+		name = s.Name
+	}
+	return IRBudget{
+		Name:        name,
+		Calls:       s.Calls,
+		Nodes:       s.Nodes,
+		Concurrency: s.Concurrency,
+		CostUSD:     s.CostUSD,
+		HasCost:     s.HasCost,
+		WallMS:      s.WallMS,
+	}
+}
+
+func formatTypeRef(ref ast.TypeRef) string {
+	if ref.Name == "" {
+		return "Void"
+	}
+	if len(ref.Args) > 0 {
+		parts := make([]string, len(ref.Args))
+		for i, a := range ref.Args {
+			parts[i] = formatTypeRef(a)
+		}
+		return ref.Name + "<" + strings.Join(parts, ", ") + ">"
+	}
+	return ref.Name
+}
+
+func callName(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.IdentExpr:
+		return e.Name
+	case *ast.FieldExpr:
+		base := callName(e.Target)
+		if base != "" {
+			return base + "." + e.Field
+		}
+		return e.Field
+	default:
+		return ""
+	}
+}
+
+func slugForExpr(expr ast.Expr) string {
+	if call, ok := expr.(*ast.CallExpr); ok {
+		if name := callName(call.Callee); name != "" {
+			return name
+		}
+	}
+	return "step"
+}
+
+func sanitizeSlug(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "step"
+	}
+	return b.String()
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
