@@ -78,7 +78,8 @@ func isSoftKeyword(k lexer.Kind) bool {
 	case lexer.Role, lexer.Agent, lexer.System, lexer.Package, lexer.Budget,
 		lexer.Version, lexer.Requires, lexer.Allow, lexer.Ask, lexer.Deny,
 		lexer.Mode, lexer.Audit, lexer.Using, lexer.On, lexer.Failure,
-		lexer.Stop, lexer.Continue, lexer.Approval, lexer.For:
+		lexer.Stop, lexer.Continue, lexer.Approval, lexer.For,
+		lexer.In, lexer.Test:
 		return true
 	default:
 		return false
@@ -205,6 +206,11 @@ func (p *parser) parseModuleFile(path string) (*ast.ModuleFile, error) {
 			decl, err = p.parseBudgetDecl(pub)
 		case lexer.Fn, lexer.Fx, lexer.Workflow:
 			decl, err = p.parseFuncOrWorkflow(pub, speculatable)
+		case lexer.Test:
+			if pub || speculatable {
+				return nil, fmt.Errorf("%s: `test` block cannot have pub or speculatable modifier", p.cur().Span)
+			}
+			decl, err = p.parseTestDecl()
 		default:
 			return nil, fmt.Errorf("%s: unexpected top-level token %s (%q)", p.cur().Span, p.cur().Kind, p.cur().Lexeme)
 		}
@@ -219,9 +225,31 @@ func (p *parser) parseModuleFile(path string) (*ast.ModuleFile, error) {
 	return mf, nil
 }
 
+func (p *parser) parseTestDecl() (ast.Decl, error) {
+	span := p.advance().Span
+	nameTok, err := p.expect(lexer.String, "test description")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(lexer.LBrace, "opening test body"); err != nil {
+		return nil, err
+	}
+	body, err := p.parseBlockBody()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(lexer.RBrace, "closing test body"); err != nil {
+		return nil, err
+	}
+	return &ast.TestDecl{Name: nameTok.Literal, Body: body, Span: span}, nil
+}
+
 func (p *parser) enforceFileKindConstraint(d ast.Decl) error {
 	switch p.kind {
 	case project.KindTypes:
+		if _, isTest := d.(*ast.TestDecl); isTest {
+			return fmt.Errorf("%s: .dyt interface files cannot contain `test` blocks", d.GetSpan())
+		}
 		if fn, ok := d.(*ast.FuncDecl); ok {
 			if fn.HasBody {
 				return fmt.Errorf("%s: .dyt interface files cannot define implementation bodies for %q", fn.Span, fn.Name)
@@ -232,13 +260,7 @@ func (p *parser) enforceFileKindConstraint(d ast.Decl) error {
 		}
 	case project.KindWorkflow:
 		switch d.(type) {
-		case *ast.TypeDecl, *ast.CapDecl, *ast.RoleDecl, *ast.BudgetDecl:
-			return nil
-		case *ast.FuncDecl:
-			fn := d.(*ast.FuncDecl)
-			if !fn.Workflow && !fn.Effectful {
-				return nil
-			}
+		case *ast.TypeDecl, *ast.EnumDecl, *ast.CapDecl, *ast.RoleDecl, *ast.AgentDecl, *ast.BudgetDecl, *ast.TestDecl, *ast.FuncDecl:
 			return nil
 		default:
 			return fmt.Errorf("%s: unsupported declaration in .dyw standalone workflow", d.GetSpan())
@@ -717,6 +739,14 @@ func (p *parser) parseStmt() (ast.Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
+		var typeAnn *ast.TypeRef
+		if p.match(lexer.Colon) {
+			tr, err := p.parseTypeRef()
+			if err != nil {
+				return nil, err
+			}
+			typeAnn = &tr
+		}
 		if _, err := p.expect(lexer.Assign, "in let binding"); err != nil {
 			return nil, err
 		}
@@ -728,7 +758,51 @@ func (p *parser) parseStmt() (ast.Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &ast.LetStmt{Name: nameTok.Lexeme, Value: val, Mod: mod, Span: span}, nil
+		return &ast.LetStmt{Name: nameTok.Lexeme, Type: typeAnn, Value: val, Mod: mod, Span: span}, nil
+	}
+	if p.check(lexer.For) {
+		span := p.advance().Span
+		firstTok, err := p.expectIdent("loop variable")
+		if err != nil {
+			return nil, err
+		}
+		idxName := ""
+		varName := firstTok.Lexeme
+		if p.match(lexer.Comma) {
+			secondTok, err := p.expectIdent("loop element variable")
+			if err != nil {
+				return nil, err
+			}
+			idxName = varName
+			varName = secondTok.Lexeme
+		}
+		if _, err := p.expect(lexer.In, "after loop variable"); err != nil {
+			return nil, err
+		}
+		iterExpr, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(lexer.LBrace, "opening for body"); err != nil {
+			return nil, err
+		}
+		body, err := p.parseBlockBody()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(lexer.RBrace, "closing for body"); err != nil {
+			return nil, err
+		}
+		return &ast.ForStmt{IndexName: idxName, VarName: varName, Iterable: iterExpr, Body: body, Span: span}, nil
+	}
+	if (p.check(lexer.Ident) || isSoftKeyword(p.cur().Kind)) && p.peekKind(1) == lexer.Assign {
+		nameTok := p.advance()
+		p.advance() // '='
+		val, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		return &ast.AssignStmt{Name: nameTok.Lexeme, Value: val, Span: nameTok.Span}, nil
 	}
 	if p.check(lexer.Return) {
 		span := p.advance().Span
@@ -856,12 +930,12 @@ func (p *parser) parseOr() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.match(lexer.Or) {
+	for p.match(lexer.Or) || p.match(lexer.PipePipe) {
 		right, err := p.parseAnd()
 		if err != nil {
 			return nil, err
 		}
-		left = &ast.BinaryExpr{Op: "or", Left: left, Right: right, Span: left.GetSpan()}
+		left = &ast.BinaryExpr{Op: "||", Left: left, Right: right, Span: left.GetSpan()}
 	}
 	return left, nil
 }
@@ -871,12 +945,12 @@ func (p *parser) parseAnd() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.match(lexer.And) {
+	for p.match(lexer.And) || p.match(lexer.AmpAmp) {
 		right, err := p.parseEq()
 		if err != nil {
 			return nil, err
 		}
-		left = &ast.BinaryExpr{Op: "and", Left: left, Right: right, Span: left.GetSpan()}
+		left = &ast.BinaryExpr{Op: "&&", Left: left, Right: right, Span: left.GetSpan()}
 	}
 	return left, nil
 }
@@ -946,13 +1020,17 @@ func (p *parser) parseMul() (ast.Expr, error) {
 }
 
 func (p *parser) parseUnary() (ast.Expr, error) {
-	if p.check(lexer.Minus) || p.check(lexer.Not) {
+	if p.check(lexer.Minus) || p.check(lexer.Not) || p.check(lexer.Bang) {
 		tok := p.advance()
+		op := tok.Lexeme
+		if tok.Kind == lexer.Not {
+			op = "!"
+		}
 		inner, err := p.parseUnary()
 		if err != nil {
 			return nil, err
 		}
-		return &ast.UnaryExpr{Op: tok.Lexeme, Expr: inner, Span: tok.Span}, nil
+		return &ast.UnaryExpr{Op: op, Expr: inner, Span: tok.Span}, nil
 	}
 	return p.parsePostfix()
 }
@@ -1072,6 +1150,11 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 		p.advance()
 		return &ast.LiteralExpr{Kind: "bool", Value: tok.Kind == lexer.True, Span: tok.Span}, nil
 	case lexer.LParen:
+		if lam, ok, err := p.tryParseLambda(); err != nil {
+			return nil, err
+		} else if ok {
+			return lam, nil
+		}
 		p.advance()
 		inner, err := p.parseExpr()
 		if err != nil {
@@ -1081,6 +1164,8 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 			return nil, err
 		}
 		return inner, nil
+	case lexer.LBrace:
+		return p.parseMapLiteral()
 	case lexer.LBracket:
 		span := p.advance().Span
 		var items []ast.Expr
@@ -1112,23 +1197,46 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 		}
 		return &ast.VerifyExpr{Target: target, Span: span}, nil
 	case lexer.If:
-		span := p.advance().Span
-		cond, err := p.parseExpr()
-		if err != nil {
-			return nil, err
+		return p.parseIfExpr()
+	case lexer.Match:
+		return p.parseMatchExpr()
+	default:
+		if tok.Kind == lexer.Ident || isSoftKeyword(tok.Kind) {
+			if p.peekKind(1) == lexer.FatArrow {
+				return p.parseSingleParamLambda()
+			}
+			p.advance()
+			return &ast.IdentExpr{Name: tok.Lexeme, Span: tok.Span}, nil
 		}
-		if _, err := p.expect(lexer.LBrace, "opening if branch"); err != nil {
-			return nil, err
-		}
-		thenStmts, err := p.parseBlockBody()
-		if err != nil {
-			return nil, err
-		}
-		if _, err := p.expect(lexer.RBrace, "closing if branch"); err != nil {
-			return nil, err
-		}
-		var elseStmts []ast.Stmt
-		if p.match(lexer.Else) {
+		return nil, fmt.Errorf("%s: unexpected token in expression: %s (%q)", tok.Span, tok.Kind, tok.Lexeme)
+	}
+}
+
+func (p *parser) parseIfExpr() (ast.Expr, error) {
+	span := p.advance().Span
+	cond, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(lexer.LBrace, "opening if branch"); err != nil {
+		return nil, err
+	}
+	thenStmts, err := p.parseBlockBody()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(lexer.RBrace, "closing if branch"); err != nil {
+		return nil, err
+	}
+	var elseStmts []ast.Stmt
+	if p.match(lexer.Else) {
+		if p.check(lexer.If) {
+			nested, err := p.parseIfExpr()
+			if err != nil {
+				return nil, err
+			}
+			elseStmts = []ast.Stmt{&ast.ExprStmt{Expr: nested, Span: nested.GetSpan()}}
+		} else {
 			if _, err := p.expect(lexer.LBrace, "opening else branch"); err != nil {
 				return nil, err
 			}
@@ -1140,54 +1248,205 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 				return nil, err
 			}
 		}
-		return &ast.IfExpr{Cond: cond, Then: thenStmts, Else: elseStmts, Span: span}, nil
-	case lexer.Match:
-		span := p.advance().Span
-		subj, err := p.parseExpr()
+	}
+	return &ast.IfExpr{Cond: cond, Then: thenStmts, Else: elseStmts, Span: span}, nil
+}
+
+func (p *parser) parseMatchExpr() (ast.Expr, error) {
+	span := p.advance().Span
+	subj, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(lexer.LBrace, "opening match"); err != nil {
+		return nil, err
+	}
+	var arms []ast.MatchArm
+	for !p.check(lexer.RBrace) {
+		arm, err := p.parseMatchArm()
 		if err != nil {
 			return nil, err
 		}
-		if _, err := p.expect(lexer.LBrace, "opening match"); err != nil {
-			return nil, err
-		}
-		var arms []ast.MatchArm
-		for !p.check(lexer.RBrace) {
-			patTok, err := p.expect(lexer.Ident, "match pattern")
-			if err != nil {
-				return nil, err
-			}
-			var bind string
-			if p.match(lexer.LParen) {
-				bTok, err := p.expect(lexer.Ident, "match pattern binding")
-				if err != nil {
-					return nil, err
-				}
-				bind = bTok.Lexeme
-				if _, err := p.expect(lexer.RParen, "closing match pattern binding"); err != nil {
-					return nil, err
-				}
-			}
-			if _, err := p.expect(lexer.FatArrow, "in match arm"); err != nil {
-				return nil, err
-			}
-			body, err := p.parseExpr()
-			if err != nil {
-				return nil, err
-			}
-			arms = append(arms, ast.MatchArm{Pattern: patTok.Lexeme, Bind: bind, Body: body})
-			p.match(lexer.Comma)
-		}
-		if _, err := p.expect(lexer.RBrace, "closing match"); err != nil {
-			return nil, err
-		}
-		return &ast.MatchExpr{Subject: subj, Arms: arms, Span: span}, nil
-	default:
-		if tok.Kind == lexer.Ident || isSoftKeyword(tok.Kind) {
-			p.advance()
-			return &ast.IdentExpr{Name: tok.Lexeme, Span: tok.Span}, nil
-		}
-		return nil, fmt.Errorf("%s: unexpected token in expression: %s (%q)", tok.Span, tok.Kind, tok.Lexeme)
+		arms = append(arms, arm)
+		p.match(lexer.Comma)
 	}
+	if _, err := p.expect(lexer.RBrace, "closing match"); err != nil {
+		return nil, err
+	}
+	return &ast.MatchExpr{Subject: subj, Arms: arms, Span: span}, nil
+}
+
+func (p *parser) parseMatchArm() (ast.MatchArm, error) {
+	tok := p.cur()
+	arm := ast.MatchArm{Span: tok.Span}
+
+	switch tok.Kind {
+	case lexer.String:
+		p.advance()
+		arm.Pattern = tok.Literal
+		arm.LitKind = "string"
+	case lexer.Int:
+		p.advance()
+		arm.Pattern = tok.Lexeme
+		arm.LitKind = "int"
+	case lexer.True, lexer.False:
+		p.advance()
+		arm.Pattern = tok.Lexeme
+		arm.LitKind = "bool"
+	default:
+		first, err := p.expectIdent("match pattern")
+		if err != nil {
+			return arm, err
+		}
+		if p.match(lexer.Dot) {
+			second, err := p.expectIdent("enum variant pattern")
+			if err != nil {
+				return arm, err
+			}
+			arm.EnumName = first.Lexeme
+			arm.Pattern = second.Lexeme
+		} else {
+			arm.Pattern = first.Lexeme
+		}
+		if p.match(lexer.LParen) {
+			for !p.check(lexer.RParen) {
+				bTok, err := p.expectIdent("match pattern binding")
+				if err != nil {
+					return arm, err
+				}
+				arm.Binds = append(arm.Binds, bTok.Lexeme)
+				if !p.match(lexer.Comma) {
+					break
+				}
+			}
+			if _, err := p.expect(lexer.RParen, "closing match pattern binding"); err != nil {
+				return arm, err
+			}
+			if len(arm.Binds) > 0 {
+				arm.Bind = arm.Binds[0]
+			}
+		}
+	}
+
+	if _, err := p.expect(lexer.FatArrow, "in match arm"); err != nil {
+		return arm, err
+	}
+	if p.match(lexer.LBrace) {
+		stmts, err := p.parseBlockBody()
+		if err != nil {
+			return arm, err
+		}
+		if _, err := p.expect(lexer.RBrace, "closing match arm block"); err != nil {
+			return arm, err
+		}
+		arm.Stmts = stmts
+	} else {
+		body, err := p.parseExpr()
+		if err != nil {
+			return arm, err
+		}
+		arm.Body = body
+	}
+	return arm, nil
+}
+
+func (p *parser) parseMapLiteral() (ast.Expr, error) {
+	span := p.advance().Span
+	if p.match(lexer.Colon) {
+		if _, err := p.expect(lexer.RBrace, "closing empty map literal"); err != nil {
+			return nil, err
+		}
+		return &ast.MapExpr{Span: span}, nil
+	}
+	var entries []ast.MapEntry
+	for !p.check(lexer.RBrace) {
+		k, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(lexer.Colon, "between map key and value"); err != nil {
+			return nil, err
+		}
+		v, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, ast.MapEntry{Key: k, Value: v})
+		if !p.match(lexer.Comma) {
+			break
+		}
+	}
+	if _, err := p.expect(lexer.RBrace, "closing map literal"); err != nil {
+		return nil, err
+	}
+	return &ast.MapExpr{Entries: entries, Span: span}, nil
+}
+
+func (p *parser) parseSingleParamLambda() (ast.Expr, error) {
+	tok := p.advance()
+	p.advance() // =>
+	body, err := p.parseLambdaBody()
+	if err != nil {
+		return nil, err
+	}
+	return &ast.LambdaExpr{
+		Params: []ast.Param{{Name: tok.Lexeme, Span: tok.Span}},
+		Body:   body,
+		Span:   tok.Span,
+	}, nil
+}
+
+func (p *parser) tryParseLambda() (ast.Expr, bool, error) {
+	saved := p.pos
+	span := p.advance().Span // consume '('
+	var params []ast.Param
+	for !p.check(lexer.RParen) {
+		pn, err := p.expectIdent("lambda parameter")
+		if err != nil {
+			p.pos = saved
+			return nil, false, nil
+		}
+		param := ast.Param{Name: pn.Lexeme, Span: pn.Span}
+		if p.match(lexer.Colon) {
+			tr, err := p.parseTypeRef()
+			if err != nil {
+				p.pos = saved
+				return nil, false, nil
+			}
+			param.Type = tr
+		}
+		params = append(params, param)
+		if !p.match(lexer.Comma) {
+			break
+		}
+	}
+	if !p.match(lexer.RParen) || !p.match(lexer.FatArrow) {
+		p.pos = saved
+		return nil, false, nil
+	}
+	body, err := p.parseLambdaBody()
+	if err != nil {
+		return nil, false, err
+	}
+	return &ast.LambdaExpr{Params: params, Body: body, Span: span}, true, nil
+}
+
+func (p *parser) parseLambdaBody() ([]ast.Stmt, error) {
+	if p.match(lexer.LBrace) {
+		stmts, err := p.parseBlockBody()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(lexer.RBrace, "closing lambda body"); err != nil {
+			return nil, err
+		}
+		return stmts, nil
+	}
+	expr, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	return []ast.Stmt{&ast.ReturnStmt{Value: expr, Span: expr.GetSpan()}}, nil
 }
 
 func (p *parser) parseStringList() ([]string, error) {

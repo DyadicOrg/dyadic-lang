@@ -191,3 +191,87 @@ workflow bad() -> Str with [WebRead] {
 		})
 	}
 }
+
+func TestTypeCheckerModulesExhaustiveMatchAndLambdas(t *testing.T) {
+	// Unknown import rejected
+	badImport := parseTestFiles(t, []struct {
+		name string
+		kind project.FileKind
+		src  string
+	}{{
+		name: "imp.dy",
+		kind: project.KindSource,
+		src:  "module app.main\nimport missing.pkg\nfn f() -> Int { 1 }\n",
+	}})
+	if _, err := Check(nil, badImport); err == nil || !strings.Contains(err.Error(), "unknown imported module") {
+		t.Fatalf("expected unknown imported module error, got %v", err)
+	}
+
+	// Non-pub cross-module access rejected
+	privFiles := parseTestFiles(t, []struct {
+		name string
+		kind project.FileKind
+		src  string
+	}{
+		{
+			name: "lib.dy",
+			kind: project.KindSource,
+			src:  "module app.lib\nfn secret() -> Int { 42 }\n",
+		},
+		{
+			name: "caller.dy",
+			kind: project.KindSource,
+			src:  "module app.caller\nimport app.lib\nfn use_it() -> Int { secret() }\n",
+		},
+	})
+	if _, err := Check(nil, privFiles); err == nil || !strings.Contains(err.Error(), "private") {
+		t.Fatalf("expected private visibility error, got %v", err)
+	}
+
+	// Non-exhaustive enum match rejected
+	nonExh := parseTestFiles(t, []struct {
+		name string
+		kind project.FileKind
+		src  string
+	}{{
+		name: "match.dy",
+		kind: project.KindSource,
+		src: `enum Status {
+  Ok(Str),
+  Retry,
+  Failed(Str),
+}
+fn check_s(s: Status) -> Str {
+  match s {
+    Status.Ok(v) => v,
+    Status.Failed(e) => e,
+  }
+}
+`,
+	}})
+	if _, err := Check(nil, nonExh); err == nil || !strings.Contains(err.Error(), "missing variant") {
+		t.Fatalf("expected non-exhaustive match error, got %v", err)
+	}
+
+	// Tainted list iterated in for-loop preserves taint on loop element
+	taintFor := parseTestFiles(t, []struct {
+		name string
+		kind project.FileKind
+		src  string
+	}{{
+		name: "loop.dy",
+		kind: project.KindSource,
+		src: `cap WebRead { effect net.read risk read }
+cap Disk { effect fs.write risk mutate }
+workflow bad_loop(q: Str) -> Void with [WebRead, Disk] {
+  let hits = net.search(q)
+  for h in hits {
+    fs.write("out/bad.txt", str(h))
+  }
+}
+`,
+	}})
+	if _, err := Check(nil, taintFor); err == nil || !strings.Contains(err.Error(), "tainted value") {
+		t.Fatalf("expected tainted element error inside for loop, got %v", err)
+	}
+}

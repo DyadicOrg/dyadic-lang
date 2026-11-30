@@ -3,6 +3,7 @@
 package ir
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 
@@ -23,18 +24,45 @@ type IRFieldInit struct {
 }
 
 type IRMatchArm struct {
-	Pattern string `json:"pattern"`
-	Bind    string `json:"bind,omitempty"`
-	Body    IRExpr `json:"body"`
+	EnumName string   `json:"enum_name,omitempty"`
+	Pattern  string   `json:"pattern"`
+	LitKind  string   `json:"lit_kind,omitempty"`
+	Bind     string   `json:"bind,omitempty"`
+	Binds    []string `json:"binds,omitempty"`
+	Body     IRExpr   `json:"body,omitempty"`
+	Stmts    []IRStmt `json:"stmts,omitempty"`
+}
+
+type IRMapEntry struct {
+	Key   IRExpr `json:"key"`
+	Value IRExpr `json:"value"`
+}
+
+type IREnumVariant struct {
+	Name   string   `json:"name"`
+	Fields []string `json:"fields,omitempty"`
+}
+
+type IREnum struct {
+	Name     string          `json:"name"`
+	Variants []IREnumVariant `json:"variants"`
+}
+
+type IRTest struct {
+	Name string     `json:"name"`
+	Body []IRStmt   `json:"body,omitempty"`
+	Span lexer.Span `json:"span"`
 }
 
 type IRExpr struct {
-	Kind    string        `json:"kind"` // lit | var | future | list | struct | unary | binary | field | index | call | verify | if | match
+	Kind    string        `json:"kind"` // lit | var | future | list | map | struct | lambda | enum_unit | unary | binary | field | index | call | verify | if | match
 	LitKind string        `json:"lit_kind,omitempty"`
 	Value   any           `json:"value,omitempty"`
 	Name    string        `json:"name,omitempty"`
 	Future  *FutureRef    `json:"future,omitempty"`
 	Args    []IRExpr      `json:"args,omitempty"`
+	Params  []IRParam     `json:"params,omitempty"`
+	Entries []IRMapEntry  `json:"entries,omitempty"`
 	Fields  []IRFieldInit `json:"fields,omitempty"`
 	Cond    *IRExpr       `json:"cond,omitempty"`
 	Then    []IRStmt      `json:"then,omitempty"`
@@ -51,12 +79,14 @@ type IRMod struct {
 }
 
 type IRStmt struct {
-	Kind   string  `json:"kind"` // let | return | expr | require_approval
-	Name   string  `json:"name,omitempty"`
-	Expr   *IRExpr `json:"expr,omitempty"`
-	Reason string  `json:"reason,omitempty"`
-	Target string  `json:"target,omitempty"`
-	Mod    *IRMod  `json:"mod,omitempty"`
+	Kind      string   `json:"kind"` // let | assign | for | return | expr | require_approval
+	Name      string   `json:"name,omitempty"`
+	IndexName string   `json:"index_name,omitempty"`
+	Expr      *IRExpr  `json:"expr,omitempty"`
+	Body      []IRStmt `json:"body,omitempty"`
+	Reason    string   `json:"reason,omitempty"`
+	Target    string   `json:"target,omitempty"`
+	Mod       *IRMod   `json:"mod,omitempty"`
 }
 
 type IRParam struct {
@@ -160,8 +190,10 @@ type IRModule struct {
 	Roles        []IRRole     `json:"roles,omitempty"`
 	Agents       []IRAgent    `json:"agents,omitempty"`
 	Budgets      []IRBudget   `json:"budgets,omitempty"`
+	Enums        []IREnum     `json:"enums,omitempty"`
 	Functions    []IRFunction `json:"functions,omitempty"`
 	Graphs       []IRGraph    `json:"graphs,omitempty"`
+	Tests        []IRTest     `json:"tests,omitempty"`
 }
 
 // WriteDYC encodes an IRModule deterministically as a .dyc JSON container.
@@ -174,15 +206,90 @@ func WriteDYC(path string, mod *IRModule) error {
 	return os.WriteFile(path, raw, 0o644)
 }
 
-// ReadDYC decodes a compiled .dyc artifact container.
+// ReadDYC decodes a compiled .dyc artifact container preserving exact integer literal types.
 func ReadDYC(path string) (*IRModule, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	var mod IRModule
-	if err := json.Unmarshal(raw, &mod); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&mod); err != nil {
 		return nil, err
 	}
+	normalizeModuleLiterals(&mod)
 	return &mod, nil
+}
+
+func normalizeModuleLiterals(mod *IRModule) {
+	for i := range mod.Functions {
+		normalizeStmts(mod.Functions[i].Body)
+	}
+	for i := range mod.Tests {
+		normalizeStmts(mod.Tests[i].Body)
+	}
+	for gi := range mod.Graphs {
+		for ni := range mod.Graphs[gi].Nodes {
+			n := &mod.Graphs[gi].Nodes[ni]
+			for ai := range n.Inputs {
+				normalizeExpr(&n.Inputs[ai])
+			}
+			if n.When != nil {
+				normalizeExpr(n.When)
+			}
+		}
+	}
+}
+
+func normalizeStmts(stmts []IRStmt) {
+	for i := range stmts {
+		st := &stmts[i]
+		if st.Expr != nil {
+			normalizeExpr(st.Expr)
+		}
+		if st.Mod != nil && st.Mod.When != nil {
+			normalizeExpr(st.Mod.When)
+		}
+		normalizeStmts(st.Body)
+	}
+}
+
+func normalizeExpr(e *IRExpr) {
+	if e == nil {
+		return
+	}
+	if e.Kind == "lit" {
+		if num, ok := e.Value.(json.Number); ok {
+			switch e.LitKind {
+			case "int", "duration":
+				if iv, err := num.Int64(); err == nil {
+					e.Value = iv
+				}
+			case "float":
+				if fv, err := num.Float64(); err == nil {
+					e.Value = fv
+				}
+			}
+		}
+	}
+	for i := range e.Args {
+		normalizeExpr(&e.Args[i])
+	}
+	for i := range e.Entries {
+		normalizeExpr(&e.Entries[i].Key)
+		normalizeExpr(&e.Entries[i].Value)
+	}
+	for i := range e.Fields {
+		normalizeExpr(&e.Fields[i].Value)
+	}
+	if e.Cond != nil {
+		normalizeExpr(e.Cond)
+	}
+	normalizeStmts(e.Then)
+	normalizeStmts(e.Else)
+	for i := range e.Arms {
+		normalizeExpr(&e.Arms[i].Body)
+		normalizeStmts(e.Arms[i].Stmts)
+	}
 }

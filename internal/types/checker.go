@@ -13,9 +13,12 @@ import (
 
 // Type represents a resolved static type in Dyadic.
 type Type struct {
-	Kind    string // int | float | str | bool | duration | cost | void | any | list | struct | enum | tainted
+	Kind    string // int | float | str | bool | duration | cost | void | any | list | map | struct | enum | func | tainted
 	Name    string
+	Key     *Type
 	Elem    *Type
+	Params  []Type
+	Return  *Type
 	Fields  map[string]Type
 	Tainted bool
 }
@@ -33,6 +36,14 @@ var (
 
 func ListOf(elem Type) Type {
 	return Type{Kind: "list", Name: "List<" + elem.String() + ">", Elem: &elem}
+}
+
+func MapOf(k, v Type) Type {
+	return Type{Kind: "map", Name: "Map<" + k.String() + ", " + v.String() + ">", Key: &k, Elem: &v}
+}
+
+func FuncOf(params []Type, ret Type) Type {
+	return Type{Kind: "func", Name: "Fn", Params: params, Return: &ret}
 }
 
 func TaintedOf(inner Type) Type {
@@ -55,6 +66,9 @@ func (t Type) String() string {
 	}
 	if t.Kind == "list" && t.Elem != nil {
 		return "List<" + t.Elem.String() + ">"
+	}
+	if t.Kind == "map" && t.Key != nil && t.Elem != nil {
+		return "Map<" + t.Key.String() + ", " + t.Elem.String() + ">"
 	}
 	if t.Name != "" {
 		return t.Name
@@ -106,28 +120,39 @@ func (e *DiagnosticsError) Error() string {
 }
 
 type Program struct {
-	Workspace   *project.Workspace
-	Files       []*ast.ModuleFile
-	Types       map[string]*ast.TypeDecl
-	Enums       map[string]*ast.EnumDecl
-	Caps        map[string]*ast.CapDecl
-	Roles       map[string]*ast.RoleDecl
-	Budgets     map[string]*ast.BudgetDecl
-	Agents      map[string]*ast.AgentDecl
-	LocalAgents map[string]map[string]*ast.AgentDecl
-	Functions   map[string]*ast.FuncDecl
-	Rules       []ast.PolicyRule
-	SystemName  string
-	SystemMode  string
-	SystemAudit string
-	ExprTypes   map[ast.Expr]Type
-	CallCaps    map[ast.Expr]*ast.CapDecl
-	Diagnostics []Diagnostic
+	Workspace    *project.Workspace
+	Files        []*ast.ModuleFile
+	Modules      map[string]bool
+	Types        map[string]*ast.TypeDecl
+	Enums        map[string]*ast.EnumDecl
+	Caps         map[string]*ast.CapDecl
+	Roles        map[string]*ast.RoleDecl
+	Budgets      map[string]*ast.BudgetDecl
+	Agents       map[string]*ast.AgentDecl
+	LocalAgents  map[string]map[string]*ast.AgentDecl
+	Functions    map[string]*ast.FuncDecl
+	Tests        []*ast.TestDecl
+	Rules        []ast.PolicyRule
+	SymbolOrigin map[string]symbolMeta
+	SystemName   string
+	SystemMode   string
+	SystemAudit  string
+	ExprTypes    map[ast.Expr]Type
+	CallCaps     map[ast.Expr]*ast.CapDecl
+	Diagnostics  []Diagnostic
+}
+
+type symbolMeta struct {
+	Module string
+	Pub    bool
+	System bool
 }
 
 type checker struct {
 	prog        *Program
+	currentFile *ast.ModuleFile
 	currentFunc *ast.FuncDecl
+	inLambda    bool
 	grantedCaps map[string]*ast.CapDecl
 	approved    map[string]bool
 	env         map[string]Type
@@ -136,26 +161,30 @@ type checker struct {
 // Check runs static semantic analysis across all parsed module files in a workspace.
 func Check(ws *project.Workspace, files []*ast.ModuleFile) (*Program, error) {
 	prog := &Program{
-		Workspace:   ws,
-		Files:       files,
-		Types:       make(map[string]*ast.TypeDecl),
-		Enums:       make(map[string]*ast.EnumDecl),
-		Caps:        make(map[string]*ast.CapDecl),
-		Roles:       make(map[string]*ast.RoleDecl),
-		Budgets:     make(map[string]*ast.BudgetDecl),
-		Agents:      make(map[string]*ast.AgentDecl),
-		LocalAgents: make(map[string]map[string]*ast.AgentDecl),
-		Functions:   make(map[string]*ast.FuncDecl),
-		SystemMode:  "enforce",
-		SystemAudit: "write_ahead",
-		ExprTypes:   make(map[ast.Expr]Type),
-		CallCaps:    make(map[ast.Expr]*ast.CapDecl),
+		Workspace:    ws,
+		Files:        files,
+		Modules:      make(map[string]bool),
+		Types:        make(map[string]*ast.TypeDecl),
+		Enums:        make(map[string]*ast.EnumDecl),
+		Caps:         make(map[string]*ast.CapDecl),
+		Roles:        make(map[string]*ast.RoleDecl),
+		Budgets:      make(map[string]*ast.BudgetDecl),
+		Agents:       make(map[string]*ast.AgentDecl),
+		LocalAgents:  make(map[string]map[string]*ast.AgentDecl),
+		Functions:    make(map[string]*ast.FuncDecl),
+		SymbolOrigin: make(map[string]symbolMeta),
+		SystemMode:   "enforce",
+		SystemAudit:  "write_ahead",
+		ExprTypes:    make(map[ast.Expr]Type),
+		CallCaps:     make(map[ast.Expr]*ast.CapDecl),
 	}
 
 	c := &checker{prog: prog}
 	c.collectSymbols(files)
+	c.validateImports(files)
 	c.validateTopLevelDecls()
 	c.checkAllFunctions()
+	c.checkAllTests()
 
 	var errs []Diagnostic
 	for _, d := range prog.Diagnostics {
@@ -177,8 +206,30 @@ func (c *checker) errf(span lexer.Span, format string, args ...any) {
 	})
 }
 
+func moduleNameOfFile(mf *ast.ModuleFile) string {
+	if mf.Module != "" {
+		return mf.Module
+	}
+	if mf.Package != nil && mf.Package.Name != "" {
+		return mf.Package.Name
+	}
+	if mf.System != "" {
+		return mf.System
+	}
+	return ""
+}
+
 func (c *checker) collectSymbols(files []*ast.ModuleFile) {
+	c.prog.Modules["std.core"] = true
+	c.prog.Modules["std.text"] = true
+	c.prog.Modules["std.collections"] = true
+	c.prog.Modules["std.verify"] = true
+
 	for _, mf := range files {
+		modName := moduleNameOfFile(mf)
+		if modName != "" {
+			c.prog.Modules[modName] = true
+		}
 		if mf.System != "" {
 			c.prog.SystemName = mf.System
 		}
@@ -189,6 +240,7 @@ func (c *checker) collectSymbols(files []*ast.ModuleFile) {
 			c.prog.SystemAudit = mf.Audit
 		}
 		c.prog.Rules = append(c.prog.Rules, mf.Rules...)
+		isSys := mf.Kind == project.KindSystem
 
 		for _, decl := range mf.Decls {
 			switch d := decl.(type) {
@@ -197,24 +249,28 @@ func (c *checker) collectSymbols(files []*ast.ModuleFile) {
 					c.errf(d.Span, "duplicate type %q", d.Name)
 				} else {
 					c.prog.Types[d.Name] = d
+					c.prog.SymbolOrigin["type:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 				}
 			case *ast.EnumDecl:
 				if _, exists := c.prog.Enums[d.Name]; exists {
 					c.errf(d.Span, "duplicate enum %q", d.Name)
 				} else {
 					c.prog.Enums[d.Name] = d
+					c.prog.SymbolOrigin["enum:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 				}
 			case *ast.CapDecl:
 				if _, exists := c.prog.Caps[d.Name]; exists {
 					c.errf(d.Span, "duplicate capability %q", d.Name)
 				} else {
 					c.prog.Caps[d.Name] = d
+					c.prog.SymbolOrigin["cap:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 				}
 			case *ast.RoleDecl:
 				if _, exists := c.prog.Roles[d.Name]; exists {
 					c.errf(d.Span, "duplicate role %q", d.Name)
 				} else {
 					c.prog.Roles[d.Name] = d
+					c.prog.SymbolOrigin["role:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 				}
 			case *ast.BudgetDecl:
 				name := d.Spec.Name
@@ -225,17 +281,20 @@ func (c *checker) collectSymbols(files []*ast.ModuleFile) {
 					c.errf(d.Span, "duplicate budget %q", name)
 				} else {
 					c.prog.Budgets[name] = d
+					c.prog.SymbolOrigin["budget:"+name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 				}
 			case *ast.AgentDecl:
 				if _, exists := c.prog.Agents[d.Name]; exists {
 					c.errf(d.Span, "duplicate agent %q", d.Name)
 				} else {
 					c.prog.Agents[d.Name] = d
+					c.prog.SymbolOrigin["agent:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 				}
 			case *ast.FuncDecl:
 				if prev, exists := c.prog.Functions[d.Name]; exists {
 					if !prev.HasBody && d.HasBody {
 						c.prog.Functions[d.Name] = d
+						c.prog.SymbolOrigin["func:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 					} else if prev.HasBody && !d.HasBody {
 						// Signature declaration matches existing body.
 					} else {
@@ -243,9 +302,39 @@ func (c *checker) collectSymbols(files []*ast.ModuleFile) {
 					}
 				} else {
 					c.prog.Functions[d.Name] = d
+					c.prog.SymbolOrigin["func:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 				}
+			case *ast.TestDecl:
+				c.prog.Tests = append(c.prog.Tests, d)
 			}
 		}
+	}
+}
+
+func (c *checker) validateImports(files []*ast.ModuleFile) {
+	for _, mf := range files {
+		for _, imp := range mf.Imports {
+			if !c.prog.Modules[imp.Path] {
+				c.errf(imp.Span, "unknown imported module %q", imp.Path)
+			}
+		}
+	}
+}
+
+func (c *checker) checkVisibility(kind, name string, span lexer.Span) {
+	if c.currentFile == nil {
+		return
+	}
+	curMod := moduleNameOfFile(c.currentFile)
+	if curMod == "" {
+		return
+	}
+	meta, ok := c.prog.SymbolOrigin[kind+":"+name]
+	if !ok || meta.System || meta.Module == "" || meta.Module == curMod {
+		return
+	}
+	if !meta.Pub {
+		c.errf(span, "%s %q in module %q is private; mark it pub to use from module %q", kind, name, meta.Module, curMod)
 	}
 }
 
@@ -304,6 +393,7 @@ func (c *checker) validateAgent(ag *ast.AgentDecl, callerCaps map[string]*ast.Ca
 func (c *checker) checkAllFunctions() {
 	seen := make(map[string]bool)
 	for _, mf := range c.prog.Files {
+		c.currentFile = mf
 		for _, decl := range mf.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok {
@@ -317,6 +407,36 @@ func (c *checker) checkAllFunctions() {
 			}
 			seen[fn.Name] = true
 			c.checkFunction(fn)
+		}
+	}
+}
+
+func (c *checker) checkAllTests() {
+	for _, mf := range c.prog.Files {
+		c.currentFile = mf
+		for _, decl := range mf.Decls {
+			td, ok := decl.(*ast.TestDecl)
+			if !ok {
+				continue
+			}
+			synth := &ast.FuncDecl{
+				Name:       "test:" + td.Name,
+				Effectful:  true,
+				Workflow:   true,
+				ReturnType: ast.TypeRef{Name: "Void"},
+				HasBody:    true,
+				Span:       td.Span,
+			}
+			c.currentFunc = synth
+			c.grantedCaps = make(map[string]*ast.CapDecl, len(c.prog.Caps))
+			for k, v := range c.prog.Caps {
+				c.grantedCaps[k] = v
+			}
+			c.approved = make(map[string]bool)
+			c.env = make(map[string]Type)
+			for _, st := range td.Body {
+				c.checkStmt(st)
+			}
 		}
 	}
 }
@@ -342,6 +462,7 @@ func (c *checker) checkFunction(fn *ast.FuncDecl) {
 			c.errf(fn.Span, "function %q references unknown capability %q", fn.Name, capName)
 			continue
 		}
+		c.checkVisibility("cap", capName, fn.Span)
 		c.grantedCaps[capName] = capDecl
 	}
 
@@ -399,8 +520,59 @@ func (c *checker) checkStmt(stmt ast.Stmt) Type {
 	case *ast.LetStmt:
 		c.checkModifiers(s.Mod, s.Span)
 		valType := c.checkExpr(s.Value)
+		if s.Type != nil {
+			wantType := c.resolveTypeRef(*s.Type, s.Span)
+			if !c.assignable(valType, wantType) {
+				c.errf(s.Span, "let %s annotated as %s, got %s", s.Name, wantType.String(), valType.String())
+			}
+			c.env[s.Name] = wantType
+			return wantType
+		}
 		c.env[s.Name] = valType
 		return valType
+	case *ast.AssignStmt:
+		prevType, exists := c.env[s.Name]
+		if !exists {
+			c.errf(s.Span, "cannot assign to undefined variable %q", s.Name)
+			return c.checkExpr(s.Value)
+		}
+		valType := c.checkExpr(s.Value)
+		if valType.Tainted {
+			c.env[s.Name] = TaintedOf(prevType.UnwrapTaint())
+		} else if !c.assignable(valType, prevType) {
+			c.errf(s.Span, "cannot assign %s to %q of type %s", valType.String(), s.Name, prevType.String())
+		}
+		return valType
+	case *ast.ForStmt:
+		iterType := c.checkExpr(s.Iterable)
+		unwrapped := iterType.UnwrapTaint()
+		var elemType Type
+		switch unwrapped.Kind {
+		case "list":
+			if unwrapped.Elem != nil {
+				elemType = *unwrapped.Elem
+			} else {
+				elemType = TypeAny
+			}
+		case "any":
+			elemType = TypeAny
+		default:
+			c.errf(s.Iterable.GetSpan(), "for loop expects List<T>, got %s", iterType.String())
+			elemType = TypeAny
+		}
+		if iterType.Tainted {
+			elemType = TaintedOf(elemType)
+		}
+		saved := c.cloneEnv()
+		if s.IndexName != "" {
+			c.env[s.IndexName] = TypeInt
+		}
+		c.env[s.VarName] = elemType
+		for _, bodyStmt := range s.Body {
+			c.checkStmt(bodyStmt)
+		}
+		c.env = saved
+		return TypeVoid
 	case *ast.ReturnStmt:
 		if s.Value == nil {
 			return TypeVoid
@@ -489,6 +661,9 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		case "user", "project", "run":
 			return TypeStr
 		}
+		if _, ok := c.prog.Enums[e.Name]; ok {
+			return Type{Kind: "enum_type", Name: e.Name}
+		}
 		c.errf(e.Span, "undefined identifier %q", e.Name)
 		return TypeAny
 
@@ -497,10 +672,65 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 			return ListOf(TypeAny)
 		}
 		first := c.checkExpr(e.Items[0])
+		anyTainted := first.Tainted
 		for _, item := range e.Items[1:] {
-			c.checkExpr(item)
+			it := c.checkExpr(item)
+			if it.Tainted {
+				anyTainted = true
+			}
 		}
-		return ListOf(first)
+		res := ListOf(first.UnwrapTaint())
+		if anyTainted {
+			return TaintedOf(res)
+		}
+		return res
+
+	case *ast.MapExpr:
+		if len(e.Entries) == 0 {
+			return MapOf(TypeStr, TypeAny)
+		}
+		kt := c.checkExpr(e.Entries[0].Key)
+		vt := c.checkExpr(e.Entries[0].Value)
+		anyTainted := kt.Tainted || vt.Tainted
+		for _, ent := range e.Entries[1:] {
+			ekt := c.checkExpr(ent.Key)
+			evt := c.checkExpr(ent.Value)
+			if ekt.Tainted || evt.Tainted {
+				anyTainted = true
+			}
+		}
+		res := MapOf(kt.UnwrapTaint(), vt.UnwrapTaint())
+		if anyTainted {
+			return TaintedOf(res)
+		}
+		return res
+
+	case *ast.LambdaExpr:
+		savedEnv := c.cloneEnv()
+		savedInLam := c.inLambda
+		c.inLambda = true
+		pTypes := make([]Type, len(e.Params))
+		for i, param := range e.Params {
+			pt := TypeAny
+			if param.Type.Name != "" {
+				pt = c.resolveTypeRef(param.Type, param.Span)
+			}
+			pTypes[i] = pt
+			c.env[param.Name] = pt
+		}
+		retT := TypeVoid
+		for i, st := range e.Body {
+			t := c.checkStmt(st)
+			if i == len(e.Body)-1 {
+				retT = t
+			}
+			if _, isRet := st.(*ast.ReturnStmt); isRet {
+				retT = t
+			}
+		}
+		c.inLambda = savedInLam
+		c.env = savedEnv
+		return FuncOf(pTypes, retT)
 
 	case *ast.StructExpr:
 		if e.TypeName == "" {
@@ -591,7 +821,7 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 			} else {
 				res = lt.UnwrapTaint()
 			}
-		case "-", "*", "/":
+		case "-", "*", "/", "%":
 			if lt.UnwrapTaint().Kind == "float" || rt.UnwrapTaint().Kind == "float" {
 				res = TypeFloat
 			} else {
@@ -610,6 +840,18 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		if targetT.Kind == "namespace" {
 			return Type{Kind: "builtin", Name: targetT.Name + "." + e.Field}
 		}
+		if targetT.Kind == "enum_type" {
+			if ed, ok := c.prog.Enums[targetT.Name]; ok {
+				c.checkVisibility("enum", ed.Name, e.Span)
+				for _, v := range ed.Variants {
+					if v.Name == e.Field {
+						return Type{Kind: "enum", Name: ed.Name}
+					}
+				}
+				c.errf(e.Span, "enum %q has no variant %q", ed.Name, e.Field)
+				return Type{Kind: "enum", Name: ed.Name}
+			}
+		}
 		if targetT.Tainted {
 			c.errf(e.Span, "cannot read field %q directly from tainted value of type %s without verify(...)", e.Field, targetT.String())
 			return TaintedOf(TypeAny)
@@ -625,14 +867,30 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 	case *ast.IndexExpr:
 		targetT := c.checkExpr(e.Target)
 		idxT := c.checkExpr(e.Index)
+		unwrapped := targetT.UnwrapTaint()
+		if unwrapped.Kind == "map" {
+			if unwrapped.Elem != nil {
+				if targetT.Tainted {
+					return TaintedOf(*unwrapped.Elem)
+				}
+				return *unwrapped.Elem
+			}
+			return TypeAny
+		}
 		if idxT.UnwrapTaint().Kind != "int" && idxT.Kind != "any" {
 			c.errf(e.Index.GetSpan(), "index must be Int, got %s", idxT.String())
 		}
-		if targetT.Kind == "list" && targetT.Elem != nil {
-			return *targetT.Elem
+		if unwrapped.Kind == "list" && unwrapped.Elem != nil {
+			if targetT.Tainted {
+				return TaintedOf(*unwrapped.Elem)
+			}
+			return *unwrapped.Elem
 		}
-		if targetT.Tainted && targetT.Elem != nil && targetT.Elem.Kind == "list" && targetT.Elem.Elem != nil {
-			return TaintedOf(*targetT.Elem.Elem)
+		if unwrapped.Kind == "str" {
+			if targetT.Tainted {
+				return TaintedOf(TypeStr)
+			}
+			return TypeStr
 		}
 		return TypeAny
 
@@ -673,18 +931,87 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		return thenT
 
 	case *ast.MatchExpr:
-		c.checkExpr(e.Subject)
-		res := TypeAny
+		subjT := c.checkExpr(e.Subject)
+		subjUnwrapped := subjT.UnwrapTaint()
+		var enumDecl *ast.EnumDecl
+		if subjUnwrapped.Kind == "enum" {
+			enumDecl = c.prog.Enums[subjUnwrapped.Name]
+		}
+		coveredVariants := make(map[string]bool)
+		hasWildcard := false
+
+		res := TypeVoid
 		for i, arm := range e.Arms {
 			saved := c.cloneEnv()
-			if arm.Bind != "" {
-				c.env[arm.Bind] = TypeAny
+			if arm.Pattern == "_" {
+				hasWildcard = true
+			} else if enumDecl != nil && arm.LitKind == "" {
+				if arm.EnumName != "" && arm.EnumName != enumDecl.Name {
+					c.errf(arm.Span, "match pattern enum %q does not match subject enum %q", arm.EnumName, enumDecl.Name)
+				}
+				var matchedVariant *ast.EnumVariant
+				for idx := range enumDecl.Variants {
+					if enumDecl.Variants[idx].Name == arm.Pattern {
+						matchedVariant = &enumDecl.Variants[idx]
+						break
+					}
+				}
+				if matchedVariant == nil {
+					c.errf(arm.Span, "enum %q has no variant %q", enumDecl.Name, arm.Pattern)
+				} else {
+					coveredVariants[matchedVariant.Name] = true
+					binds := arm.Binds
+					if len(binds) == 0 && arm.Bind != "" {
+						binds = []string{arm.Bind}
+					}
+					for bi, bname := range binds {
+						bt := TypeAny
+						if bi < len(matchedVariant.Fields) {
+							bt = c.resolveTypeRef(matchedVariant.Fields[bi], arm.Span)
+						}
+						if subjT.Tainted {
+							bt = TaintedOf(bt)
+						}
+						c.env[bname] = bt
+					}
+				}
+			} else {
+				for _, bname := range arm.Binds {
+					c.env[bname] = TypeAny
+				}
 			}
-			at := c.checkExpr(arm.Body)
+
+			var at Type
+			if len(arm.Stmts) > 0 {
+				at = TypeVoid
+				for si, st := range arm.Stmts {
+					t := c.checkStmt(st)
+					if si == len(arm.Stmts)-1 {
+						at = t
+					}
+					if _, isRet := st.(*ast.ReturnStmt); isRet {
+						at = t
+					}
+				}
+			} else {
+				at = c.checkExpr(arm.Body)
+			}
 			if i == 0 {
 				res = at
 			}
 			c.env = saved
+		}
+
+		if enumDecl != nil && !hasWildcard {
+			var missing []string
+			for _, v := range enumDecl.Variants {
+				if !coveredVariants[v.Name] {
+					missing = append(missing, v.Name)
+				}
+			}
+			if len(missing) > 0 {
+				c.errf(e.Span, "non-exhaustive match on enum %q: missing variant(s) [%s]", enumDecl.Name, strings.Join(missing, ", "))
+			}
 		}
 		return res
 
@@ -696,15 +1023,27 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 func (c *checker) checkCall(call *ast.CallExpr) Type {
 	name := calleeName(call.Callee)
 
-	// Enum variant constructor: e.g. Outcome.Ok(...) or Ok(...)
+	// Enum variant constructor: e.g. Outcome.Ok(...)
 	if dot := strings.IndexByte(name, '.'); dot > 0 {
 		enumName, variant := name[:dot], name[dot+1:]
 		if ed, ok := c.prog.Enums[enumName]; ok {
-			for _, arg := range call.Args {
-				c.checkExpr(arg)
+			c.checkVisibility("enum", ed.Name, call.Span)
+			argTypes := make([]Type, len(call.Args))
+			for i, arg := range call.Args {
+				argTypes[i] = c.checkExpr(arg)
 			}
 			for _, v := range ed.Variants {
 				if v.Name == variant {
+					if len(argTypes) != len(v.Fields) {
+						c.errf(call.Span, "variant %s.%s expects %d argument(s), got %d", enumName, variant, len(v.Fields), len(argTypes))
+					} else {
+						for i, ftRef := range v.Fields {
+							ft := c.resolveTypeRef(ftRef, call.Span)
+							if !c.assignable(argTypes[i], ft) {
+								c.errf(call.Args[i].GetSpan(), "variant %s.%s argument %d expects %s, got %s", enumName, variant, i+1, ft.String(), argTypes[i].String())
+							}
+						}
+					}
 					return Type{Kind: "enum", Name: ed.Name}
 				}
 			}
@@ -719,7 +1058,15 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 		argTypes[i] = c.checkExpr(arg)
 	}
 
-	// Pure built-in functions
+	// Calling a locally bound closure/function value
+	if localT, isLocal := c.env[name]; isLocal && localT.Kind == "func" {
+		if localT.Return != nil {
+			return *localT.Return
+		}
+		return TypeAny
+	}
+
+	// Pure built-in functions and higher-order collection combinators
 	switch name {
 	case "len":
 		if len(argTypes) != 1 {
@@ -739,12 +1086,58 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 		return TypeInt
 	case "float":
 		return TypeFloat
-	case "unique", "sort":
+	case "unique", "sort", "reverse":
 		if len(argTypes) == 1 {
 			return argTypes[0]
 		}
 		return ListOf(TypeAny)
-	case "join":
+	case "push", "concat":
+		if len(argTypes) > 0 {
+			return argTypes[0]
+		}
+		return ListOf(TypeAny)
+	case "slice":
+		if len(argTypes) > 0 {
+			return argTypes[0]
+		}
+		return TypeAny
+	case "range":
+		return ListOf(TypeInt)
+	case "sum":
+		if len(argTypes) > 0 && argTypes[0].Tainted {
+			return TaintedOf(TypeInt)
+		}
+		return TypeInt
+	case "min", "max":
+		if len(argTypes) > 0 && argTypes[0].Elem != nil {
+			return *argTypes[0].Elem
+		}
+		return TypeInt
+	case "join", "trim", "replace", "lower", "upper":
+		if len(argTypes) > 0 && argTypes[0].Tainted {
+			return TaintedOf(TypeStr)
+		}
+		return TypeStr
+	case "split":
+		if len(argTypes) > 0 && argTypes[0].Tainted {
+			return TaintedOf(ListOf(TypeStr))
+		}
+		return ListOf(TypeStr)
+	case "starts_with", "ends_with", "contains", "has_key":
+		return TypeBool
+	case "keys":
+		return ListOf(TypeStr)
+	case "values":
+		if len(argTypes) > 0 && argTypes[0].UnwrapTaint().Elem != nil {
+			return ListOf(*argTypes[0].UnwrapTaint().Elem)
+		}
+		return ListOf(TypeAny)
+	case "merge":
+		if len(argTypes) > 0 {
+			return argTypes[0]
+		}
+		return MapOf(TypeStr, TypeAny)
+	case "sha256":
 		if len(argTypes) > 0 && argTypes[0].Tainted {
 			return TaintedOf(TypeStr)
 		}
@@ -759,8 +1152,53 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 			return TaintedOf(TypeAny)
 		}
 		return TypeAny
-	case "contains":
+	case "map":
+		if len(argTypes) < 2 {
+			c.errf(call.Span, "map expects (list, fn)")
+			return ListOf(TypeAny)
+		}
+		resElem := TypeAny
+		if argTypes[1].Kind == "func" && argTypes[1].Return != nil {
+			resElem = *argTypes[1].Return
+		}
+		res := ListOf(resElem.UnwrapTaint())
+		if argTypes[0].Tainted || resElem.Tainted {
+			return TaintedOf(res)
+		}
+		return res
+	case "filter":
+		if len(argTypes) < 2 {
+			c.errf(call.Span, "filter expects (list, predicate)")
+			return ListOf(TypeAny)
+		}
+		return argTypes[0]
+	case "fold":
+		if len(argTypes) < 3 {
+			c.errf(call.Span, "fold expects (list, init, reducer)")
+			return TypeAny
+		}
+		res := argTypes[1]
+		if argTypes[2].Kind == "func" && argTypes[2].Return != nil && argTypes[2].Return.Kind != "any" {
+			res = *argTypes[2].Return
+		}
+		if argTypes[0].Tainted && !res.Tainted {
+			return TaintedOf(res)
+		}
+		return res
+	case "any", "all":
 		return TypeBool
+	case "assert":
+		if len(argTypes) < 1 || len(argTypes) > 2 {
+			c.errf(call.Span, "assert expects 1 or 2 arguments")
+		} else if argTypes[0].UnwrapTaint().Kind != "bool" && argTypes[0].Kind != "any" {
+			c.errf(call.Args[0].GetSpan(), "assert condition must be Bool, got %s", argTypes[0].String())
+		}
+		return TypeVoid
+	case "assert_eq":
+		if len(argTypes) != 2 {
+			c.errf(call.Span, "assert_eq expects 2 arguments")
+		}
+		return TypeVoid
 	}
 
 	// Built-in effectful host primitives
@@ -795,6 +1233,10 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 		c.requireEffect(call, []string{"memory.read", "memory"}, true)
 		c.rejectTaintedArgs(call, argTypes, name)
 		return TypeStr
+	case "memory.list":
+		c.requireEffect(call, []string{"memory.read", "memory"}, true)
+		c.rejectTaintedArgs(call, argTypes, name)
+		return ListOf(TypeStr)
 	case "memory.write":
 		c.requireEffect(call, []string{"memory.write", "memory"}, false)
 		c.rejectTaintedArgs(call, argTypes, name)
@@ -843,6 +1285,7 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 		c.errf(call.Span, "undefined function %q", name)
 		return TypeAny
 	}
+	c.checkVisibility("func", target.Name, call.Span)
 
 	if (target.Effectful || target.Workflow) && !c.currentFunc.Effectful && !c.currentFunc.Workflow {
 		c.errf(call.Span, "pure fn %q cannot call effectful function %q", c.currentFunc.Name, target.Name)
@@ -926,6 +1369,11 @@ func (c *checker) resolveTypeRef(ref ast.TypeRef, span lexer.Span) Type {
 			return ListOf(c.resolveTypeRef(ref.Args[0], span))
 		}
 		return ListOf(TypeAny)
+	case "Map":
+		if len(ref.Args) == 2 {
+			return MapOf(c.resolveTypeRef(ref.Args[0], span), c.resolveTypeRef(ref.Args[1], span))
+		}
+		return MapOf(TypeStr, TypeAny)
 	case "Tainted":
 		if len(ref.Args) == 1 {
 			return TaintedOf(c.resolveTypeRef(ref.Args[0], span))
@@ -939,11 +1387,13 @@ func (c *checker) resolveTypeRef(ref ast.TypeRef, span lexer.Span) Type {
 		return Type{Kind: "struct", Name: "Record", Fields: fields}
 	default:
 		if td, ok := c.prog.Types[ref.Name]; ok {
+			c.checkVisibility("type", td.Name, span)
 			t := c.resolveTypeRef(td.Alias, td.Span)
 			t.Name = td.Name
 			return t
 		}
 		if ed, ok := c.prog.Enums[ref.Name]; ok {
+			c.checkVisibility("enum", ed.Name, span)
 			return Type{Kind: "enum", Name: ed.Name}
 		}
 		c.errf(span, "unknown type %q", ref.Name)
@@ -969,6 +1419,12 @@ func (c *checker) assignable(from, to Type) bool {
 			return true
 		}
 		return c.assignable(*from.Elem, *to.Elem)
+	}
+	if from.Kind == "map" && to.Kind == "map" {
+		if from.Key == nil || to.Key == nil || from.Elem == nil || to.Elem == nil {
+			return true
+		}
+		return c.assignable(*from.Key, *to.Key) && c.assignable(*from.Elem, *to.Elem)
 	}
 	if from.Kind == "struct" && to.Kind == "struct" {
 		return from.Name == to.Name || from.Name == "Record" || to.Name == "Record" || from.Name == "Struct" || to.Name == "Struct"

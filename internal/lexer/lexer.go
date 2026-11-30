@@ -32,17 +32,22 @@ const (
 	FatArrow Kind = "=>"
 	Pipe     Kind = "|>"
 
-	Plus  Kind = "+"
-	Minus Kind = "-"
-	Star  Kind = "*"
-	Slash Kind = "/"
-	Pct   Kind = "%"
-	Eq    Kind = "=="
-	Neq   Kind = "!="
-	Lt    Kind = "<"
-	Lte   Kind = "<="
-	Gt    Kind = ">"
-	Gte   Kind = ">="
+	Plus     Kind = "+"
+	Minus    Kind = "-"
+	Star     Kind = "*"
+	Slash    Kind = "/"
+	Pct      Kind = "%"
+	Bang     Kind = "!"
+	Eq       Kind = "=="
+	Neq      Kind = "!="
+	Lt       Kind = "<"
+	Lte      Kind = "<="
+	Gt       Kind = ">"
+	Gte      Kind = ">="
+	AmpAmp   Kind = "&&"
+	PipePipe Kind = "||"
+
+	Comment Kind = "COMMENT"
 
 	Module       Kind = "module"
 	Import       Kind = "import"
@@ -56,6 +61,7 @@ const (
 	Fx           Kind = "fx"
 	Speculatable Kind = "speculatable"
 	Workflow     Kind = "workflow"
+	Test         Kind = "test"
 	System       Kind = "system"
 	Package      Kind = "package"
 	Let          Kind = "let"
@@ -77,6 +83,7 @@ const (
 	With         Kind = "with"
 	Within       Kind = "within"
 	For          Kind = "for"
+	In           Kind = "in"
 	Return       Kind = "return"
 	Allow        Kind = "allow"
 	Ask          Kind = "ask"
@@ -106,6 +113,7 @@ var keywords = map[string]Kind{
 	"fx":           Fx,
 	"speculatable": Speculatable,
 	"workflow":     Workflow,
+	"test":         Test,
 	"system":       System,
 	"package":      Package,
 	"let":          Let,
@@ -127,6 +135,7 @@ var keywords = map[string]Kind{
 	"with":         With,
 	"within":       Within,
 	"for":          For,
+	"in":           In,
 	"return":       Return,
 	"allow":        Allow,
 	"ask":          Ask,
@@ -164,11 +173,17 @@ type Token struct {
 
 // Scan converts Dyadic source bytes into a slice of tokens ending with EOF.
 func Scan(file, src string) ([]Token, error) {
+	toks, _, err := ScanWithComments(file, src)
+	return toks, err
+}
+
+// ScanWithComments scans tokens while preserving # and // comment tokens separately.
+func ScanWithComments(file, src string) ([]Token, []Token, error) {
 	if !utf8.ValidString(src) {
-		return nil, fmt.Errorf("%s: source must be valid UTF-8", file)
+		return nil, nil, fmt.Errorf("%s: source must be valid UTF-8", file)
 	}
 	if strings.ContainsRune(src, '\x00') {
-		return nil, fmt.Errorf("%s: source cannot contain NUL bytes", file)
+		return nil, nil, fmt.Errorf("%s: source cannot contain NUL bytes", file)
 	}
 	s := &scanner{
 		file: file,
@@ -176,15 +191,17 @@ func Scan(file, src string) ([]Token, error) {
 		line: 1,
 		col:  1,
 	}
-	return s.scanAll()
+	toks, err := s.scanAll()
+	return toks, s.comments, err
 }
 
 type scanner struct {
-	file   string
-	src    string
-	offset int
-	line   int
-	col    int
+	file     string
+	src      string
+	offset   int
+	line     int
+	col      int
+	comments []Token
 }
 
 func (s *scanner) scanAll() ([]Token, error) {
@@ -215,7 +232,7 @@ func (s *scanner) scanAll() ([]Token, error) {
 			continue
 		}
 		switch r {
-		case '{', '}', '(', ')', '[', ']', ',', ':', '.', '=', '+', '-', '*', '/', '%', '<', '>':
+		case '{', '}', '(', ')', '[', ']', ',', ':', '.', '=', '+', '-', '*', '/', '%', '<', '>', '!':
 			s.advance(r, w)
 			k := Kind(string(r))
 			out = append(out, Token{
@@ -269,13 +286,29 @@ func (s *scanner) advance(r rune, w int) {
 }
 
 func (s *scanner) skipLineComment() {
+	startLine, startCol, startOff := s.line, s.col, s.offset
 	for s.offset < len(s.src) {
 		r, w := s.peek()
-		s.advance(r, w)
 		if r == '\n' {
+			text := strings.TrimRight(s.src[startOff:s.offset], "\r")
+			s.comments = append(s.comments, Token{
+				Kind:    Comment,
+				Lexeme:  text,
+				Literal: text,
+				Span:    Span{File: s.file, Line: startLine, Col: startCol, Offset: startOff, Length: len(text)},
+			})
+			s.advance(r, w)
 			return
 		}
+		s.advance(r, w)
 	}
+	text := strings.TrimRight(s.src[startOff:s.offset], "\r")
+	s.comments = append(s.comments, Token{
+		Kind:    Comment,
+		Lexeme:  text,
+		Literal: text,
+		Span:    Span{File: s.file, Line: startLine, Col: startCol, Offset: startOff, Length: len(text)},
+	})
 }
 
 func (s *scanner) matchTwo() string {
@@ -284,7 +317,7 @@ func (s *scanner) matchTwo() string {
 	}
 	pair := s.src[s.offset : s.offset+2]
 	switch pair {
-	case "->", "=>", "|>", "==", "!=", "<=", ">=":
+	case "->", "=>", "|>", "==", "!=", "<=", ">=", "&&", "||":
 		return pair
 	}
 	return ""
