@@ -13,10 +13,12 @@ import (
 
 // Type represents a resolved static type in Dyadic.
 type Type struct {
-	Kind    string // int | float | str | bool | duration | cost | void | any | list | map | struct | enum | func | tainted
+	Kind    string // int | float | str | bool | duration | cost | void | any | list | map | struct | enum | func | tainted | typevar | module_ns | module_prefix
 	Name    string
+	Module  string
 	Key     *Type
 	Elem    *Type
+	Args    []Type
 	Params  []Type
 	Return  *Type
 	Fields  map[string]Type
@@ -71,6 +73,13 @@ func (t Type) String() string {
 		return "Map<" + t.Key.String() + ", " + t.Elem.String() + ">"
 	}
 	if t.Name != "" {
+		if len(t.Args) > 0 {
+			parts := make([]string, len(t.Args))
+			for i, a := range t.Args {
+				parts[i] = a.String()
+			}
+			return t.Name + "<" + strings.Join(parts, ", ") + ">"
+		}
 		return t.Name
 	}
 	return t.Kind
@@ -120,26 +129,32 @@ func (e *DiagnosticsError) Error() string {
 }
 
 type Program struct {
-	Workspace    *project.Workspace
-	Files        []*ast.ModuleFile
-	Modules      map[string]bool
-	Types        map[string]*ast.TypeDecl
-	Enums        map[string]*ast.EnumDecl
-	Caps         map[string]*ast.CapDecl
-	Roles        map[string]*ast.RoleDecl
-	Budgets      map[string]*ast.BudgetDecl
-	Agents       map[string]*ast.AgentDecl
-	LocalAgents  map[string]map[string]*ast.AgentDecl
-	Functions    map[string]*ast.FuncDecl
-	Tests        []*ast.TestDecl
-	Rules        []ast.PolicyRule
-	SymbolOrigin map[string]symbolMeta
-	SystemName   string
-	SystemMode   string
-	SystemAudit  string
-	ExprTypes    map[ast.Expr]Type
-	CallCaps     map[ast.Expr]*ast.CapDecl
-	Diagnostics  []Diagnostic
+	Workspace          *project.Workspace
+	Files              []*ast.ModuleFile
+	Modules            map[string]bool
+	Types              map[string]*ast.TypeDecl
+	Enums              map[string]*ast.EnumDecl
+	Caps               map[string]*ast.CapDecl
+	Roles              map[string]*ast.RoleDecl
+	Budgets            map[string]*ast.BudgetDecl
+	Agents             map[string]*ast.AgentDecl
+	LocalAgents        map[string]map[string]*ast.AgentDecl
+	Functions          map[string]*ast.FuncDecl
+	QualifiedTypes     map[string]*ast.TypeDecl
+	QualifiedEnums     map[string]*ast.EnumDecl
+	QualifiedFunctions map[string]*ast.FuncDecl
+	FileAliases        map[*ast.ModuleFile]map[string]string
+	Tests              []*ast.TestDecl
+	Rules              []ast.PolicyRule
+	SymbolOrigin       map[string]symbolMeta
+	SystemName         string
+	SystemMode         string
+	SystemAudit        string
+	ExprTypes          map[ast.Expr]Type
+	CallCaps           map[ast.Expr]*ast.CapDecl
+	ResolvedCalls      map[ast.Expr]string
+	ResolvedEnums      map[ast.Expr]string
+	Diagnostics        []Diagnostic
 }
 
 type symbolMeta struct {
@@ -156,27 +171,34 @@ type checker struct {
 	grantedCaps map[string]*ast.CapDecl
 	approved    map[string]bool
 	env         map[string]Type
+	typeParams  map[string]bool
 }
 
 // Check runs static semantic analysis across all parsed module files in a workspace.
 func Check(ws *project.Workspace, files []*ast.ModuleFile) (*Program, error) {
 	prog := &Program{
-		Workspace:    ws,
-		Files:        files,
-		Modules:      make(map[string]bool),
-		Types:        make(map[string]*ast.TypeDecl),
-		Enums:        make(map[string]*ast.EnumDecl),
-		Caps:         make(map[string]*ast.CapDecl),
-		Roles:        make(map[string]*ast.RoleDecl),
-		Budgets:      make(map[string]*ast.BudgetDecl),
-		Agents:       make(map[string]*ast.AgentDecl),
-		LocalAgents:  make(map[string]map[string]*ast.AgentDecl),
-		Functions:    make(map[string]*ast.FuncDecl),
-		SymbolOrigin: make(map[string]symbolMeta),
-		SystemMode:   "enforce",
-		SystemAudit:  "write_ahead",
-		ExprTypes:    make(map[ast.Expr]Type),
-		CallCaps:     make(map[ast.Expr]*ast.CapDecl),
+		Workspace:          ws,
+		Files:              files,
+		Modules:            make(map[string]bool),
+		Types:              make(map[string]*ast.TypeDecl),
+		Enums:              make(map[string]*ast.EnumDecl),
+		Caps:               make(map[string]*ast.CapDecl),
+		Roles:              make(map[string]*ast.RoleDecl),
+		Budgets:            make(map[string]*ast.BudgetDecl),
+		Agents:             make(map[string]*ast.AgentDecl),
+		LocalAgents:        make(map[string]map[string]*ast.AgentDecl),
+		Functions:          make(map[string]*ast.FuncDecl),
+		QualifiedTypes:     make(map[string]*ast.TypeDecl),
+		QualifiedEnums:     make(map[string]*ast.EnumDecl),
+		QualifiedFunctions: make(map[string]*ast.FuncDecl),
+		FileAliases:        make(map[*ast.ModuleFile]map[string]string),
+		SymbolOrigin:       make(map[string]symbolMeta),
+		SystemMode:         "enforce",
+		SystemAudit:        "write_ahead",
+		ExprTypes:          make(map[ast.Expr]Type),
+		CallCaps:           make(map[ast.Expr]*ast.CapDecl),
+		ResolvedCalls:      make(map[ast.Expr]string),
+		ResolvedEnums:      make(map[ast.Expr]string),
 	}
 
 	c := &checker{prog: prog}
@@ -224,6 +246,8 @@ func (c *checker) collectSymbols(files []*ast.ModuleFile) {
 	c.prog.Modules["std.text"] = true
 	c.prog.Modules["std.collections"] = true
 	c.prog.Modules["std.verify"] = true
+	c.prog.Modules["std.math"] = true
+	c.prog.Modules["std.selfhost"] = true
 
 	for _, mf := range files {
 		modName := moduleNameOfFile(mf)
@@ -251,12 +275,18 @@ func (c *checker) collectSymbols(files []*ast.ModuleFile) {
 					c.prog.Types[d.Name] = d
 					c.prog.SymbolOrigin["type:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 				}
+				if modName != "" {
+					c.prog.QualifiedTypes[modName+"."+d.Name] = d
+				}
 			case *ast.EnumDecl:
 				if _, exists := c.prog.Enums[d.Name]; exists {
 					c.errf(d.Span, "duplicate enum %q", d.Name)
 				} else {
 					c.prog.Enums[d.Name] = d
 					c.prog.SymbolOrigin["enum:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
+				}
+				if modName != "" {
+					c.prog.QualifiedEnums[modName+"."+d.Name] = d
 				}
 			case *ast.CapDecl:
 				if _, exists := c.prog.Caps[d.Name]; exists {
@@ -304,6 +334,11 @@ func (c *checker) collectSymbols(files []*ast.ModuleFile) {
 					c.prog.Functions[d.Name] = d
 					c.prog.SymbolOrigin["func:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 				}
+				if modName != "" {
+					if prevQ, existsQ := c.prog.QualifiedFunctions[modName+"."+d.Name]; !existsQ || (!prevQ.HasBody && d.HasBody) {
+						c.prog.QualifiedFunctions[modName+"."+d.Name] = d
+					}
+				}
 			case *ast.TestDecl:
 				c.prog.Tests = append(c.prog.Tests, d)
 			}
@@ -313,11 +348,20 @@ func (c *checker) collectSymbols(files []*ast.ModuleFile) {
 
 func (c *checker) validateImports(files []*ast.ModuleFile) {
 	for _, mf := range files {
+		aliases := make(map[string]string)
 		for _, imp := range mf.Imports {
 			if !c.prog.Modules[imp.Path] {
 				c.errf(imp.Span, "unknown imported module %q", imp.Path)
 			}
+			aliases[imp.Path] = imp.Path
+			if dot := strings.LastIndexByte(imp.Path, '.'); dot >= 0 && dot+1 < len(imp.Path) {
+				leaf := imp.Path[dot+1:]
+				if _, exists := aliases[leaf]; !exists {
+					aliases[leaf] = imp.Path
+				}
+			}
 		}
+		c.prog.FileAliases[mf] = aliases
 	}
 }
 
@@ -446,6 +490,17 @@ func (c *checker) checkFunction(fn *ast.FuncDecl) {
 	c.grantedCaps = make(map[string]*ast.CapDecl)
 	c.approved = make(map[string]bool)
 	c.env = make(map[string]Type)
+	savedTP := c.typeParams
+	if len(fn.TypeParams) > 0 {
+		tp := make(map[string]bool, len(fn.TypeParams))
+		for _, name := range fn.TypeParams {
+			tp[name] = true
+		}
+		c.typeParams = tp
+	} else {
+		c.typeParams = nil
+	}
+	defer func() { c.typeParams = savedTP }()
 
 	if !fn.Effectful && !fn.Workflow {
 		if len(fn.Caps) > 0 {
@@ -656,13 +711,19 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 			return Type{Kind: "func", Name: e.Name}
 		}
 		switch e.Name {
-		case "io", "net", "fs", "memory", "agent", "shell":
+		case "io", "net", "fs", "memory", "agent", "shell", "workspace":
 			return Type{Kind: "namespace", Name: e.Name}
 		case "user", "project", "run":
 			return TypeStr
 		}
 		if _, ok := c.prog.Enums[e.Name]; ok {
 			return Type{Kind: "enum_type", Name: e.Name}
+		}
+		if modPath, ok := c.resolveModuleAlias(e.Name); ok {
+			return Type{Kind: "module_ns", Name: modPath}
+		}
+		if c.isModulePrefix(e.Name) {
+			return Type{Kind: "module_prefix", Name: e.Name}
 		}
 		c.errf(e.Span, "undefined identifier %q", e.Name)
 		return TypeAny
@@ -747,14 +808,44 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 			}
 			return TypeAny
 		}
-		expected := c.resolveTypeRef(td.Alias, td.Span)
-		seen := make(map[string]bool)
+		c.checkVisibility("type", td.Name, e.Span)
+		fieldTypes := make([]Type, len(e.Fields))
 		anyTainted := false
-		for _, f := range e.Fields {
+		for i, f := range e.Fields {
 			ft := c.checkExpr(f.Value)
+			fieldTypes[i] = ft
 			if ft.Tainted {
 				anyTainted = true
 			}
+		}
+		var subst map[string]Type
+		if len(td.TypeParams) > 0 {
+			tpSet := make(map[string]bool, len(td.TypeParams))
+			subst = make(map[string]Type, len(td.TypeParams))
+			for _, tp := range td.TypeParams {
+				tpSet[tp] = true
+				subst[tp] = TypeAny
+			}
+			for i, f := range e.Fields {
+				for _, declField := range td.Alias.Fields {
+					if declField.Name == f.Name {
+						unifyType(declField.Type, fieldTypes[i], tpSet, subst)
+					}
+				}
+			}
+		}
+		expected := c.resolveTypeRefWithSubst(td.Alias, td.Span, subst)
+		expected.Name = td.Name
+		if len(td.TypeParams) > 0 {
+			args := make([]Type, len(td.TypeParams))
+			for i, tp := range td.TypeParams {
+				args[i] = subst[tp]
+			}
+			expected.Args = args
+		}
+		seen := make(map[string]bool)
+		for i, f := range e.Fields {
+			ft := fieldTypes[i]
 			seen[f.Name] = true
 			if expected.Fields != nil {
 				declT, exists := expected.Fields[f.Name]
@@ -801,6 +892,9 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 				if capDecl, used := c.prog.CallCaps[synth]; used {
 					c.prog.CallCaps[call] = capDecl
 				}
+				if rc, used := c.prog.ResolvedCalls[synth]; used {
+					c.prog.ResolvedCalls[call] = rc
+				}
 				return t
 			}
 			_ = left
@@ -840,12 +934,40 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		if targetT.Kind == "namespace" {
 			return Type{Kind: "builtin", Name: targetT.Name + "." + e.Field}
 		}
+		if targetT.Kind == "module_prefix" {
+			combined := targetT.Name + "." + e.Field
+			if modPath, ok := c.resolveModuleAlias(combined); ok {
+				return Type{Kind: "module_ns", Name: modPath}
+			}
+			if c.isModulePrefix(combined) {
+				return Type{Kind: "module_prefix", Name: combined}
+			}
+			c.errf(e.Span, "unknown module %q", combined)
+			return TypeAny
+		}
+		if targetT.Kind == "module_ns" {
+			if qfn, ok := c.prog.QualifiedFunctions[targetT.Name+"."+e.Field]; ok {
+				c.checkVisibility("func", qfn.Name, e.Span)
+				return Type{Kind: "func", Name: qfn.Name, Module: targetT.Name}
+			}
+			if qed, ok := c.prog.QualifiedEnums[targetT.Name+"."+e.Field]; ok {
+				c.checkVisibility("enum", qed.Name, e.Span)
+				return Type{Kind: "enum_type", Name: qed.Name}
+			}
+			c.errf(e.Span, "module %q has no exported member %q", targetT.Name, e.Field)
+			return TypeAny
+		}
 		if targetT.Kind == "enum_type" {
 			if ed, ok := c.prog.Enums[targetT.Name]; ok {
 				c.checkVisibility("enum", ed.Name, e.Span)
 				for _, v := range ed.Variants {
 					if v.Name == e.Field {
-						return Type{Kind: "enum", Name: ed.Name}
+						c.prog.ResolvedEnums[e] = ed.Name
+						args := make([]Type, len(ed.TypeParams))
+						for i := range args {
+							args[i] = TypeAny
+						}
+						return Type{Kind: "enum", Name: ed.Name, Args: args}
 					}
 				}
 				c.errf(e.Span, "enum %q has no variant %q", ed.Name, e.Field)
@@ -960,6 +1082,17 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 					c.errf(arm.Span, "enum %q has no variant %q", enumDecl.Name, arm.Pattern)
 				} else {
 					coveredVariants[matchedVariant.Name] = true
+					armSubst := make(map[string]Type)
+					if len(enumDecl.TypeParams) > 0 {
+						unwrappedSubj := subjT.UnwrapTaint()
+						for ti, tp := range enumDecl.TypeParams {
+							if ti < len(unwrappedSubj.Args) {
+								armSubst[tp] = unwrappedSubj.Args[ti]
+							} else {
+								armSubst[tp] = TypeAny
+							}
+						}
+					}
 					binds := arm.Binds
 					if len(binds) == 0 && arm.Bind != "" {
 						binds = []string{arm.Bind}
@@ -967,7 +1100,7 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 					for bi, bname := range binds {
 						bt := TypeAny
 						if bi < len(matchedVariant.Fields) {
-							bt = c.resolveTypeRef(matchedVariant.Fields[bi], arm.Span)
+							bt = c.resolveTypeRefWithSubst(matchedVariant.Fields[bi], arm.Span, armSubst)
 						}
 						if subjT.Tainted {
 							bt = TaintedOf(bt)
@@ -1023,31 +1156,47 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 func (c *checker) checkCall(call *ast.CallExpr) Type {
 	name := calleeName(call.Callee)
 
-	// Enum variant constructor: e.g. Outcome.Ok(...)
-	if dot := strings.IndexByte(name, '.'); dot > 0 {
-		enumName, variant := name[:dot], name[dot+1:]
-		if ed, ok := c.prog.Enums[enumName]; ok {
+	// Enum variant constructor: e.g. Outcome.Ok(...) or core.Option.Some(...)
+	if lastDot := strings.LastIndexByte(name, '.'); lastDot > 0 {
+		enumRef, variant := name[:lastDot], name[lastDot+1:]
+		if ed := c.resolveEnumByName(enumRef); ed != nil {
 			c.checkVisibility("enum", ed.Name, call.Span)
+			c.prog.ResolvedCalls[call] = ed.Name + "." + variant
 			argTypes := make([]Type, len(call.Args))
 			for i, arg := range call.Args {
 				argTypes[i] = c.checkExpr(arg)
 			}
+			tpSet := make(map[string]bool, len(ed.TypeParams))
+			enumSubst := make(map[string]Type, len(ed.TypeParams))
+			for _, tp := range ed.TypeParams {
+				tpSet[tp] = true
+				enumSubst[tp] = TypeAny
+			}
 			for _, v := range ed.Variants {
 				if v.Name == variant {
 					if len(argTypes) != len(v.Fields) {
-						c.errf(call.Span, "variant %s.%s expects %d argument(s), got %d", enumName, variant, len(v.Fields), len(argTypes))
+						c.errf(call.Span, "variant %s.%s expects %d argument(s), got %d", ed.Name, variant, len(v.Fields), len(argTypes))
 					} else {
 						for i, ftRef := range v.Fields {
-							ft := c.resolveTypeRef(ftRef, call.Span)
+							if len(ed.TypeParams) > 0 {
+								unifyType(ftRef, argTypes[i], tpSet, enumSubst)
+							}
+						}
+						for i, ftRef := range v.Fields {
+							ft := c.resolveTypeRefWithSubst(ftRef, call.Span, enumSubst)
 							if !c.assignable(argTypes[i], ft) {
-								c.errf(call.Args[i].GetSpan(), "variant %s.%s argument %d expects %s, got %s", enumName, variant, i+1, ft.String(), argTypes[i].String())
+								c.errf(call.Args[i].GetSpan(), "variant %s.%s argument %d expects %s, got %s", ed.Name, variant, i+1, ft.String(), argTypes[i].String())
 							}
 						}
 					}
-					return Type{Kind: "enum", Name: ed.Name}
+					args := make([]Type, len(ed.TypeParams))
+					for i, tp := range ed.TypeParams {
+						args[i] = enumSubst[tp]
+					}
+					return Type{Kind: "enum", Name: ed.Name, Args: args}
 				}
 			}
-			c.errf(call.Span, "enum %q has no variant %q", enumName, variant)
+			c.errf(call.Span, "enum %q has no variant %q", ed.Name, variant)
 			return Type{Kind: "enum", Name: ed.Name}
 		}
 	}
@@ -1248,6 +1397,17 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 		}
 		c.rejectTaintedArgs(call, argTypes, name)
 		return TypeStr
+	case "workspace.read_lines":
+		c.requireEffect(call, []string{"fs.read", "fs"}, true)
+		c.rejectTaintedArgs(call, argTypes, name)
+		return ListOf(TypeStr)
+	case "workspace.patch":
+		capDecl := c.requireEffect(call, []string{"fs.write", "fs"}, false)
+		if capDecl != nil && RiskRank(capDecl.Risk) < RiskRank("mutate") {
+			c.errf(call.Span, "workspace.patch requires capability with risk mutate or danger, got %q (%s)", capDecl.Name, capDecl.Risk)
+		}
+		c.rejectTaintedArgs(call, argTypes, name)
+		return TypeStr
 	case "agent.run":
 		if !c.currentFunc.Effectful && !c.currentFunc.Workflow {
 			c.errf(call.Span, "agent.run is effectful and cannot be called inside pure fn %q", c.currentFunc.Name)
@@ -1279,8 +1439,20 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 		return TypeStr
 	}
 
-	// User-declared function (`fn`, `fx`, `workflow`)
+	// User-declared function (`fn`, `fx`, `workflow`), including module-qualified imports.
 	target, ok := c.prog.Functions[name]
+	if !ok {
+		if lastDot := strings.LastIndexByte(name, '.'); lastDot > 0 {
+			modAlias, fnName := name[:lastDot], name[lastDot+1:]
+			if modPath, aliasOK := c.resolveModuleAlias(modAlias); aliasOK {
+				if qfn, qok := c.prog.QualifiedFunctions[modPath+"."+fnName]; qok {
+					target = qfn
+					ok = true
+					c.prog.ResolvedCalls[call] = qfn.Name
+				}
+			}
+		}
+	}
 	if !ok {
 		c.errf(call.Span, "undefined function %q", name)
 		return TypeAny
@@ -1304,18 +1476,29 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 		}
 	}
 
+	fnTPs := make(map[string]bool, len(target.TypeParams))
+	fnSubst := make(map[string]Type, len(target.TypeParams))
+	for _, tp := range target.TypeParams {
+		fnTPs[tp] = true
+		fnSubst[tp] = TypeAny
+	}
 	if len(call.Args) != len(target.Params) {
 		c.errf(call.Span, "call to %q expects %d arguments, got %d", target.Name, len(target.Params), len(call.Args))
 	} else {
+		if len(target.TypeParams) > 0 {
+			for i, param := range target.Params {
+				unifyType(param.Type, argTypes[i], fnTPs, fnSubst)
+			}
+		}
 		for i, param := range target.Params {
-			pt := c.resolveTypeRef(param.Type, param.Span)
+			pt := c.resolveTypeRefWithSubst(param.Type, param.Span, fnSubst)
 			if !c.assignable(argTypes[i], pt) {
 				c.errf(call.Args[i].GetSpan(), "argument %q of %q expects %s, got %s", param.Name, target.Name, pt.String(), argTypes[i].String())
 			}
 		}
 	}
 
-	return c.resolveTypeRef(target.ReturnType, target.Span)
+	return c.resolveTypeRefWithSubst(target.ReturnType, target.Span, fnSubst)
 }
 
 func (c *checker) requireEffect(call *ast.CallExpr, accepted []string, readSafe bool) *ast.CapDecl {
@@ -1347,8 +1530,20 @@ func (c *checker) rejectTaintedArgs(call *ast.CallExpr, argTypes []Type, op stri
 }
 
 func (c *checker) resolveTypeRef(ref ast.TypeRef, span lexer.Span) Type {
+	return c.resolveTypeRefWithSubst(ref, span, nil)
+}
+
+func (c *checker) resolveTypeRefWithSubst(ref ast.TypeRef, span lexer.Span, subst map[string]Type) Type {
+	if subst != nil {
+		if t, ok := subst[ref.Name]; ok {
+			return t
+		}
+	}
+	if c.typeParams != nil && c.typeParams[ref.Name] {
+		return Type{Kind: "typevar", Name: ref.Name}
+	}
 	switch ref.Name {
-	case "", "Void":
+	case "", "Void", "Unit":
 		return TypeVoid
 	case "Int":
 		return TypeInt
@@ -1366,38 +1561,157 @@ func (c *checker) resolveTypeRef(ref ast.TypeRef, span lexer.Span) Type {
 		return TypeAny
 	case "List":
 		if len(ref.Args) == 1 {
-			return ListOf(c.resolveTypeRef(ref.Args[0], span))
+			return ListOf(c.resolveTypeRefWithSubst(ref.Args[0], span, subst))
 		}
 		return ListOf(TypeAny)
 	case "Map":
 		if len(ref.Args) == 2 {
-			return MapOf(c.resolveTypeRef(ref.Args[0], span), c.resolveTypeRef(ref.Args[1], span))
+			return MapOf(c.resolveTypeRefWithSubst(ref.Args[0], span, subst), c.resolveTypeRefWithSubst(ref.Args[1], span, subst))
 		}
 		return MapOf(TypeStr, TypeAny)
 	case "Tainted":
 		if len(ref.Args) == 1 {
-			return TaintedOf(c.resolveTypeRef(ref.Args[0], span))
+			return TaintedOf(c.resolveTypeRefWithSubst(ref.Args[0], span, subst))
 		}
 		return TaintedOf(TypeAny)
 	case "Record", "Struct":
 		fields := make(map[string]Type, len(ref.Fields))
 		for _, f := range ref.Fields {
-			fields[f.Name] = c.resolveTypeRef(f.Type, f.Span)
+			fields[f.Name] = c.resolveTypeRefWithSubst(f.Type, f.Span, subst)
 		}
 		return Type{Kind: "struct", Name: "Record", Fields: fields}
 	default:
-		if td, ok := c.prog.Types[ref.Name]; ok {
+		if td := c.resolveTypeByName(ref.Name); td != nil {
 			c.checkVisibility("type", td.Name, span)
-			t := c.resolveTypeRef(td.Alias, td.Span)
+			if len(td.TypeParams) == 0 && len(ref.Args) > 0 {
+				c.errf(span, "type %q does not accept type arguments", td.Name)
+			} else if len(td.TypeParams) > 0 && len(ref.Args) > 0 && len(ref.Args) != len(td.TypeParams) {
+				c.errf(span, "type %q expects %d type argument(s), got %d", td.Name, len(td.TypeParams), len(ref.Args))
+			}
+			childSubst := make(map[string]Type, len(td.TypeParams))
+			args := make([]Type, len(td.TypeParams))
+			for i, tp := range td.TypeParams {
+				at := TypeAny
+				if i < len(ref.Args) {
+					at = c.resolveTypeRefWithSubst(ref.Args[i], span, subst)
+				}
+				childSubst[tp] = at
+				args[i] = at
+			}
+			t := c.resolveTypeRefWithSubst(td.Alias, td.Span, childSubst)
 			t.Name = td.Name
+			t.Args = args
 			return t
 		}
-		if ed, ok := c.prog.Enums[ref.Name]; ok {
+		if ed := c.resolveEnumByName(ref.Name); ed != nil {
 			c.checkVisibility("enum", ed.Name, span)
-			return Type{Kind: "enum", Name: ed.Name}
+			if len(ed.TypeParams) == 0 && len(ref.Args) > 0 {
+				c.errf(span, "enum %q does not accept type arguments", ed.Name)
+			} else if len(ed.TypeParams) > 0 && len(ref.Args) > 0 && len(ref.Args) != len(ed.TypeParams) {
+				c.errf(span, "enum %q expects %d type argument(s), got %d", ed.Name, len(ed.TypeParams), len(ref.Args))
+			}
+			args := make([]Type, len(ed.TypeParams))
+			for i := range ed.TypeParams {
+				if i < len(ref.Args) {
+					args[i] = c.resolveTypeRefWithSubst(ref.Args[i], span, subst)
+				} else {
+					args[i] = TypeAny
+				}
+			}
+			return Type{Kind: "enum", Name: ed.Name, Args: args}
 		}
 		c.errf(span, "unknown type %q", ref.Name)
 		return TypeAny
+	}
+}
+
+func (c *checker) resolveModuleAlias(alias string) (string, bool) {
+	if c.currentFile == nil || c.prog.FileAliases == nil {
+		return "", false
+	}
+	aliases := c.prog.FileAliases[c.currentFile]
+	if aliases == nil {
+		return "", false
+	}
+	modPath, ok := aliases[alias]
+	return modPath, ok
+}
+
+func (c *checker) isModulePrefix(prefix string) bool {
+	if c.currentFile == nil || c.prog.FileAliases == nil {
+		return false
+	}
+	aliases := c.prog.FileAliases[c.currentFile]
+	dotPrefix := prefix + "."
+	for modPath := range aliases {
+		if strings.HasPrefix(modPath, dotPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *checker) resolveEnumByName(name string) *ast.EnumDecl {
+	if ed, ok := c.prog.Enums[name]; ok {
+		return ed
+	}
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 {
+		modAlias, enumName := name[:dot], name[dot+1:]
+		if modPath, ok := c.resolveModuleAlias(modAlias); ok {
+			return c.prog.QualifiedEnums[modPath+"."+enumName]
+		}
+	}
+	return nil
+}
+
+func (c *checker) resolveTypeByName(name string) *ast.TypeDecl {
+	if td, ok := c.prog.Types[name]; ok {
+		return td
+	}
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 {
+		modAlias, typeName := name[:dot], name[dot+1:]
+		if modPath, ok := c.resolveModuleAlias(modAlias); ok {
+			return c.prog.QualifiedTypes[modPath+"."+typeName]
+		}
+	}
+	return nil
+}
+
+func unifyType(param ast.TypeRef, arg Type, typeParams map[string]bool, subst map[string]Type) {
+	if param.Name == "" {
+		return
+	}
+	unwrapped := arg.UnwrapTaint()
+	if typeParams[param.Name] {
+		if prev, exists := subst[param.Name]; !exists || prev.Kind == "any" {
+			subst[param.Name] = arg
+		}
+		return
+	}
+	switch param.Name {
+	case "List":
+		if len(param.Args) == 1 && unwrapped.Kind == "list" && unwrapped.Elem != nil {
+			unifyType(param.Args[0], *unwrapped.Elem, typeParams, subst)
+		}
+	case "Map":
+		if len(param.Args) == 2 && unwrapped.Kind == "map" {
+			if unwrapped.Key != nil {
+				unifyType(param.Args[0], *unwrapped.Key, typeParams, subst)
+			}
+			if unwrapped.Elem != nil {
+				unifyType(param.Args[1], *unwrapped.Elem, typeParams, subst)
+			}
+		}
+	case "Tainted":
+		if len(param.Args) == 1 {
+			unifyType(param.Args[0], unwrapped, typeParams, subst)
+		}
+	default:
+		if len(param.Args) > 0 && len(param.Args) == len(unwrapped.Args) {
+			for i, pa := range param.Args {
+				unifyType(pa, unwrapped.Args[i], typeParams, subst)
+			}
+		}
 	}
 }
 
@@ -1414,6 +1728,9 @@ func (c *checker) assignable(from, to Type) bool {
 	if from.Kind == "any" || to.Kind == "any" {
 		return true
 	}
+	if from.Kind == "typevar" || to.Kind == "typevar" {
+		return from.Kind == to.Kind && from.Name == to.Name
+	}
 	if from.Kind == "list" && to.Kind == "list" {
 		if from.Elem == nil || to.Elem == nil {
 			return true
@@ -1427,9 +1744,32 @@ func (c *checker) assignable(from, to Type) bool {
 		return c.assignable(*from.Key, *to.Key) && c.assignable(*from.Elem, *to.Elem)
 	}
 	if from.Kind == "struct" && to.Kind == "struct" {
-		return from.Name == to.Name || from.Name == "Record" || to.Name == "Record" || from.Name == "Struct" || to.Name == "Struct"
+		if from.Name != to.Name {
+			return from.Name == "Record" || to.Name == "Record" || from.Name == "Struct" || to.Name == "Struct"
+		}
+		if len(from.Args) > 0 && len(to.Args) > 0 && len(from.Args) == len(to.Args) {
+			for i := range from.Args {
+				if !c.assignable(from.Args[i], to.Args[i]) {
+					return false
+				}
+			}
+		}
+		return true
 	}
-	return from.Kind == to.Kind && (from.Name == to.Name || to.Kind != "enum")
+	if from.Kind == "enum" && to.Kind == "enum" {
+		if from.Name != to.Name {
+			return false
+		}
+		if len(from.Args) > 0 && len(to.Args) > 0 && len(from.Args) == len(to.Args) {
+			for i := range from.Args {
+				if !c.assignable(from.Args[i], to.Args[i]) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return from.Kind == to.Kind
 }
 
 func (c *checker) lookupAgent(name string) *ast.AgentDecl {

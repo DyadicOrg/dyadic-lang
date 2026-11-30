@@ -352,9 +352,34 @@ func (p *parser) parseTypeRef() (ast.TypeRef, error) {
 	return tr, nil
 }
 
+func (p *parser) parseTypeParams() ([]string, error) {
+	if !p.match(lexer.Lt) {
+		return nil, nil
+	}
+	var out []string
+	for !p.check(lexer.Gt) {
+		tok, err := p.expect(lexer.Ident, "generic type parameter")
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, tok.Lexeme)
+		if !p.match(lexer.Comma) {
+			break
+		}
+	}
+	if _, err := p.expect(lexer.Gt, "closing type parameter list"); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (p *parser) parseTypeDecl(pub bool) (ast.Decl, error) {
 	span := p.advance().Span
 	nameTok, err := p.expect(lexer.Ident, "type name")
+	if err != nil {
+		return nil, err
+	}
+	tparams, err := p.parseTypeParams()
 	if err != nil {
 		return nil, err
 	}
@@ -365,12 +390,16 @@ func (p *parser) parseTypeDecl(pub bool) (ast.Decl, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ast.TypeDecl{Pub: pub, Name: nameTok.Lexeme, Alias: ref, Span: span}, nil
+	return &ast.TypeDecl{Pub: pub, Name: nameTok.Lexeme, TypeParams: tparams, Alias: ref, Span: span}, nil
 }
 
 func (p *parser) parseEnumDecl(pub bool) (ast.Decl, error) {
 	span := p.advance().Span
 	nameTok, err := p.expect(lexer.Ident, "enum name")
+	if err != nil {
+		return nil, err
+	}
+	tparams, err := p.parseTypeParams()
 	if err != nil {
 		return nil, err
 	}
@@ -405,7 +434,7 @@ func (p *parser) parseEnumDecl(pub bool) (ast.Decl, error) {
 	if _, err := p.expect(lexer.RBrace, "closing enum"); err != nil {
 		return nil, err
 	}
-	return &ast.EnumDecl{Pub: pub, Name: nameTok.Lexeme, Variants: variants, Span: span}, nil
+	return &ast.EnumDecl{Pub: pub, Name: nameTok.Lexeme, TypeParams: tparams, Variants: variants, Span: span}, nil
 }
 
 func (p *parser) parseCapDecl(pub bool) (ast.Decl, error) {
@@ -653,6 +682,11 @@ func (p *parser) parseFuncOrWorkflow(pub, speculatable bool) (ast.Decl, error) {
 		return nil, err
 	}
 	fn.Name = nameTok.Lexeme
+	tparams, err := p.parseTypeParams()
+	if err != nil {
+		return nil, err
+	}
+	fn.TypeParams = tparams
 	if _, err := p.expect(lexer.LParen, "before parameter list"); err != nil {
 		return nil, err
 	}
@@ -683,7 +717,7 @@ func (p *parser) parseFuncOrWorkflow(pub, speculatable bool) (ast.Decl, error) {
 		}
 		fn.ReturnType = rt
 	} else {
-		fn.ReturnType = ast.TypeRef{Name: "Unit", Span: tok.Span}
+		fn.ReturnType = ast.TypeRef{Name: "Void", Span: tok.Span}
 	}
 	if p.match(lexer.With) {
 		caps, err := p.parseIdentList()
@@ -1049,7 +1083,8 @@ func (p *parser) parsePostfix() (ast.Expr, error) {
 			expr = &ast.FieldExpr{Target: expr, Field: name, Span: expr.GetSpan()}
 			continue
 		}
-		if p.match(lexer.LParen) {
+		if p.check(lexer.LParen) && (p.pos == 0 || p.cur().Span.Line == p.tokens[p.pos-1].Span.Line) {
+			p.advance()
 			var args []ast.Expr
 			for !p.check(lexer.RParen) {
 				arg, err := p.parseExpr()
@@ -1067,7 +1102,8 @@ func (p *parser) parsePostfix() (ast.Expr, error) {
 			expr = &ast.CallExpr{Callee: expr, Args: args, Span: expr.GetSpan()}
 			continue
 		}
-		if p.match(lexer.LBracket) {
+		if p.check(lexer.LBracket) && (p.pos == 0 || p.cur().Span.Line == p.tokens[p.pos-1].Span.Line) {
+			p.advance()
 			idx, err := p.parseExpr()
 			if err != nil {
 				return nil, err
@@ -1078,7 +1114,7 @@ func (p *parser) parsePostfix() (ast.Expr, error) {
 			expr = &ast.IndexExpr{Target: expr, Index: idx, Span: expr.GetSpan()}
 			continue
 		}
-		if p.check(lexer.LBrace) {
+		if p.check(lexer.LBrace) && (p.pos == 0 || p.cur().Span.Line == p.tokens[p.pos-1].Span.Line) {
 			if id, ok := expr.(*ast.IdentExpr); ok && len(id.Name) > 0 && id.Name[0] >= 'A' && id.Name[0] <= 'Z' {
 				fields, err := p.parseStructFields()
 				if err != nil {

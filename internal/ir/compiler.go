@@ -87,7 +87,7 @@ func Compile(prog *types.Program) (*IRModule, error) {
 			if td, ok := decl.(*ast.TestDecl); ok {
 				body := make([]IRStmt, len(td.Body))
 				for i, st := range td.Body {
-					body[i] = lowerStmt(st, nil, nil, prog.Enums)
+					body[i] = lowerStmt(st, nil, nil, prog)
 				}
 				mod.Tests = append(mod.Tests, IRTest{
 					Name: td.Name,
@@ -109,7 +109,7 @@ func Compile(prog *types.Program) (*IRModule, error) {
 			}
 			seenFuncs[fn.Name] = true
 
-			mod.Functions = append(mod.Functions, compileFunction(canonical, prog.Enums))
+			mod.Functions = append(mod.Functions, compileFunction(canonical, prog))
 			if canonical.HasBody && (canonical.Workflow || canonical.Effectful) {
 				g, err := compileGraph(prog, canonical)
 				if err != nil {
@@ -205,7 +205,7 @@ func computeSourceHash(prog *types.Program) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func compileFunction(fn *ast.FuncDecl, enums map[string]*ast.EnumDecl) IRFunction {
+func compileFunction(fn *ast.FuncDecl, prog *types.Program) IRFunction {
 	out := IRFunction{
 		Name:         fn.Name,
 		Pub:          fn.Pub,
@@ -221,7 +221,7 @@ func compileFunction(fn *ast.FuncDecl, enums map[string]*ast.EnumDecl) IRFunctio
 		})
 	}
 	for _, st := range fn.Body {
-		out.Body = append(out.Body, lowerStmt(st, nil, nil, enums))
+		out.Body = append(out.Body, lowerStmt(st, nil, nil, prog))
 	}
 	return out
 }
@@ -283,7 +283,7 @@ func compileGraph(prog *types.Program, fn *ast.FuncDecl) (IRGraph, error) {
 
 		case *ast.ForStmt:
 			depsMap := make(map[string]bool)
-			lowered := lowerStmt(s, b.boundNode, depsMap, prog.Enums)
+			lowered := lowerStmt(s, b.boundNode, depsMap, prog)
 			if b.lastMutateID != "" {
 				depsMap[b.lastMutateID] = true
 			}
@@ -420,11 +420,11 @@ func compileGraph(prog *types.Program, fn *ast.FuncDecl) (IRGraph, error) {
 
 func (b *graphBuilder) buildExprNode(id, bind string, expr ast.Expr, mod ast.Modifiers, span lexer.Span) IRNode {
 	depsMap := make(map[string]bool)
-	lowered := lowerExpr(expr, b.boundNode, depsMap, b.prog.Enums)
+	lowered := lowerExpr(expr, b.boundNode, depsMap, b.prog)
 
 	var whenExpr *IRExpr
 	if mod.When != nil {
-		w := lowerExpr(mod.When, b.boundNode, depsMap, b.prog.Enums)
+		w := lowerExpr(mod.When, b.boundNode, depsMap, b.prog)
 		whenExpr = &w
 	}
 
@@ -485,9 +485,12 @@ func (b *graphBuilder) classifyNode(expr ast.Expr, lowered IRExpr) (op, symbol, 
 			if capDecl, exists := b.prog.CallCaps[call]; exists {
 				b.prog.CallCaps[synth] = capDecl
 			}
+			if rc, exists := b.prog.ResolvedCalls[call]; exists {
+				b.prog.ResolvedCalls[synth] = rc
+			}
 			expr = synth
 			depsDummy := map[string]bool{}
-			lowered = lowerExpr(synth, b.boundNode, depsDummy, b.prog.Enums)
+			lowered = lowerExpr(synth, b.boundNode, depsDummy, b.prog)
 		}
 	}
 
@@ -497,7 +500,7 @@ func (b *graphBuilder) classifyNode(expr ast.Expr, lowered IRExpr) (op, symbol, 
 	case *ast.IfExpr:
 		return "branch", "if", "", "", false, []IRExpr{lowered}
 	case *ast.CallExpr:
-		name := callName(e.Callee)
+		name := resolvedCallName(b.prog, e)
 		capDecl := b.prog.CallCaps[e]
 		if capDecl != nil {
 			capName = capDecl.Name
@@ -549,45 +552,45 @@ func (b *graphBuilder) addNode(n IRNode) {
 	b.nodeByID[n.ID] = &b.nodes[len(b.nodes)-1]
 }
 
-func lowerStmt(st ast.Stmt, bound map[string]string, deps map[string]bool, enums map[string]*ast.EnumDecl) IRStmt {
+func lowerStmt(st ast.Stmt, bound map[string]string, deps map[string]bool, prog *types.Program) IRStmt {
 	switch s := st.(type) {
 	case *ast.LetStmt:
-		e := lowerExpr(s.Value, bound, deps, enums)
-		return IRStmt{Kind: "let", Name: s.Name, Expr: &e, Mod: lowerMod(s.Mod, bound, deps, enums)}
+		e := lowerExpr(s.Value, bound, deps, prog)
+		return IRStmt{Kind: "let", Name: s.Name, Expr: &e, Mod: lowerMod(s.Mod, bound, deps, prog)}
 	case *ast.AssignStmt:
-		e := lowerExpr(s.Value, bound, deps, enums)
+		e := lowerExpr(s.Value, bound, deps, prog)
 		return IRStmt{Kind: "assign", Name: s.Name, Expr: &e}
 	case *ast.ForStmt:
-		iter := lowerExpr(s.Iterable, bound, deps, enums)
+		iter := lowerExpr(s.Iterable, bound, deps, prog)
 		body := make([]IRStmt, len(s.Body))
 		for i, bst := range s.Body {
-			body[i] = lowerStmt(bst, bound, deps, enums)
+			body[i] = lowerStmt(bst, bound, deps, prog)
 		}
 		return IRStmt{Kind: "for", IndexName: s.IndexName, Name: s.VarName, Expr: &iter, Body: body}
 	case *ast.ReturnStmt:
 		var ep *IRExpr
 		if s.Value != nil {
-			e := lowerExpr(s.Value, bound, deps, enums)
+			e := lowerExpr(s.Value, bound, deps, prog)
 			ep = &e
 		}
 		return IRStmt{Kind: "return", Expr: ep}
 	case *ast.RequireApprovalStmt:
 		return IRStmt{Kind: "require_approval", Reason: s.Reason, Target: s.Target}
 	case *ast.ExprStmt:
-		e := lowerExpr(s.Expr, bound, deps, enums)
-		return IRStmt{Kind: "expr", Expr: &e, Mod: lowerMod(s.Mod, bound, deps, enums)}
+		e := lowerExpr(s.Expr, bound, deps, prog)
+		return IRStmt{Kind: "expr", Expr: &e, Mod: lowerMod(s.Mod, bound, deps, prog)}
 	default:
 		return IRStmt{Kind: "expr"}
 	}
 }
 
-func lowerMod(m ast.Modifiers, bound map[string]string, deps map[string]bool, enums map[string]*ast.EnumDecl) *IRMod {
+func lowerMod(m ast.Modifiers, bound map[string]string, deps map[string]bool, prog *types.Program) *IRMod {
 	if m.When == nil && m.Retry == 0 && m.BackoffMS == 0 && m.TimeoutMS == 0 && m.OnFailure == "" {
 		return nil
 	}
 	var w *IRExpr
 	if m.When != nil {
-		e := lowerExpr(m.When, bound, deps, enums)
+		e := lowerExpr(m.When, bound, deps, prog)
 		w = &e
 	}
 	return &IRMod{
@@ -599,7 +602,7 @@ func lowerMod(m ast.Modifiers, bound map[string]string, deps map[string]bool, en
 	}
 }
 
-func lowerExpr(expr ast.Expr, bound map[string]string, deps map[string]bool, enums map[string]*ast.EnumDecl) IRExpr {
+func lowerExpr(expr ast.Expr, bound map[string]string, deps map[string]bool, prog *types.Program) IRExpr {
 	if expr == nil {
 		return IRExpr{Kind: "lit", LitKind: "bool", Value: true}
 	}
@@ -619,15 +622,15 @@ func lowerExpr(expr ast.Expr, bound map[string]string, deps map[string]bool, enu
 	case *ast.ListExpr:
 		items := make([]IRExpr, len(e.Items))
 		for i, it := range e.Items {
-			items[i] = lowerExpr(it, bound, deps, enums)
+			items[i] = lowerExpr(it, bound, deps, prog)
 		}
 		return IRExpr{Kind: "list", Args: items}
 	case *ast.MapExpr:
 		entries := make([]IRMapEntry, len(e.Entries))
 		for i, ent := range e.Entries {
 			entries[i] = IRMapEntry{
-				Key:   lowerExpr(ent.Key, bound, deps, enums),
-				Value: lowerExpr(ent.Value, bound, deps, enums),
+				Key:   lowerExpr(ent.Key, bound, deps, prog),
+				Value: lowerExpr(ent.Value, bound, deps, prog),
 			}
 		}
 		return IRExpr{Kind: "map", Entries: entries}
@@ -638,40 +641,45 @@ func lowerExpr(expr ast.Expr, bound map[string]string, deps map[string]bool, enu
 		}
 		body := make([]IRStmt, len(e.Body))
 		for i, st := range e.Body {
-			body[i] = lowerStmt(st, bound, deps, enums)
+			body[i] = lowerStmt(st, bound, deps, prog)
 		}
 		return IRExpr{Kind: "lambda", Params: params, Then: body}
 	case *ast.StructExpr:
 		fields := make([]IRFieldInit, len(e.Fields))
 		for i, f := range e.Fields {
-			fields[i] = IRFieldInit{Name: f.Name, Value: lowerExpr(f.Value, bound, deps, enums)}
+			fields[i] = IRFieldInit{Name: f.Name, Value: lowerExpr(f.Value, bound, deps, prog)}
 		}
 		return IRExpr{Kind: "struct", Name: e.TypeName, Fields: fields}
 	case *ast.UnaryExpr:
-		return IRExpr{Kind: "unary", Name: e.Op, Args: []IRExpr{lowerExpr(e.Expr, bound, deps, enums)}}
+		return IRExpr{Kind: "unary", Name: e.Op, Args: []IRExpr{lowerExpr(e.Expr, bound, deps, prog)}}
 	case *ast.BinaryExpr:
 		if e.Op == "|>" {
 			if call, ok := e.Right.(*ast.CallExpr); ok {
 				args := make([]IRExpr, 0, 1+len(call.Args))
-				args = append(args, lowerExpr(e.Left, bound, deps, enums))
+				args = append(args, lowerExpr(e.Left, bound, deps, prog))
 				for _, a := range call.Args {
-					args = append(args, lowerExpr(a, bound, deps, enums))
+					args = append(args, lowerExpr(a, bound, deps, prog))
 				}
-				return IRExpr{Kind: "call", Name: callName(call.Callee), Args: args}
+				return IRExpr{Kind: "call", Name: resolvedCallName(prog, call), Args: args}
 			}
 		}
 		return IRExpr{
 			Kind: "binary",
 			Name: e.Op,
-			Args: []IRExpr{lowerExpr(e.Left, bound, deps, enums), lowerExpr(e.Right, bound, deps, enums)},
+			Args: []IRExpr{lowerExpr(e.Left, bound, deps, prog), lowerExpr(e.Right, bound, deps, prog)},
 		}
 	case *ast.FieldExpr:
-		if id, ok := e.Target.(*ast.IdentExpr); ok && enums != nil {
-			if _, isEnum := enums[id.Name]; isEnum {
+		if prog != nil && prog.ResolvedEnums != nil {
+			if enumName, ok := prog.ResolvedEnums[e]; ok {
+				return IRExpr{Kind: "enum_unit", Name: enumName + "." + e.Field}
+			}
+		}
+		if id, ok := e.Target.(*ast.IdentExpr); ok && prog != nil && prog.Enums != nil {
+			if _, isEnum := prog.Enums[id.Name]; isEnum {
 				return IRExpr{Kind: "enum_unit", Name: id.Name + "." + e.Field}
 			}
 		}
-		target := lowerExpr(e.Target, bound, deps, enums)
+		target := lowerExpr(e.Target, bound, deps, prog)
 		if target.Kind == "future" && target.Future != nil && target.Future.Field == "" {
 			f := *target.Future
 			f.Field = e.Field
@@ -679,33 +687,33 @@ func lowerExpr(expr ast.Expr, bound map[string]string, deps map[string]bool, enu
 		}
 		return IRExpr{Kind: "field", Name: e.Field, Args: []IRExpr{target}}
 	case *ast.IndexExpr:
-		return IRExpr{Kind: "index", Args: []IRExpr{lowerExpr(e.Target, bound, deps, enums), lowerExpr(e.Index, bound, deps, enums)}}
+		return IRExpr{Kind: "index", Args: []IRExpr{lowerExpr(e.Target, bound, deps, prog), lowerExpr(e.Index, bound, deps, prog)}}
 	case *ast.CallExpr:
 		args := make([]IRExpr, len(e.Args))
 		for i, a := range e.Args {
-			args[i] = lowerExpr(a, bound, deps, enums)
+			args[i] = lowerExpr(a, bound, deps, prog)
 		}
-		return IRExpr{Kind: "call", Name: callName(e.Callee), Args: args}
+		return IRExpr{Kind: "call", Name: resolvedCallName(prog, e), Args: args}
 	case *ast.VerifyExpr:
-		return IRExpr{Kind: "verify", Args: []IRExpr{lowerExpr(e.Target, bound, deps, enums)}}
+		return IRExpr{Kind: "verify", Args: []IRExpr{lowerExpr(e.Target, bound, deps, prog)}}
 	case *ast.IfExpr:
-		cond := lowerExpr(e.Cond, bound, deps, enums)
+		cond := lowerExpr(e.Cond, bound, deps, prog)
 		thenStmts := make([]IRStmt, len(e.Then))
 		for i, st := range e.Then {
-			thenStmts[i] = lowerStmt(st, bound, deps, enums)
+			thenStmts[i] = lowerStmt(st, bound, deps, prog)
 		}
 		elseStmts := make([]IRStmt, len(e.Else))
 		for i, st := range e.Else {
-			elseStmts[i] = lowerStmt(st, bound, deps, enums)
+			elseStmts[i] = lowerStmt(st, bound, deps, prog)
 		}
 		return IRExpr{Kind: "if", Cond: &cond, Then: thenStmts, Else: elseStmts}
 	case *ast.MatchExpr:
-		subj := lowerExpr(e.Subject, bound, deps, enums)
+		subj := lowerExpr(e.Subject, bound, deps, prog)
 		arms := make([]IRMatchArm, len(e.Arms))
 		for i, arm := range e.Arms {
 			stmts := make([]IRStmt, len(arm.Stmts))
 			for si, st := range arm.Stmts {
-				stmts[si] = lowerStmt(st, bound, deps, enums)
+				stmts[si] = lowerStmt(st, bound, deps, prog)
 			}
 			arms[i] = IRMatchArm{
 				EnumName: arm.EnumName,
@@ -713,7 +721,7 @@ func lowerExpr(expr ast.Expr, bound map[string]string, deps map[string]bool, enu
 				LitKind:  arm.LitKind,
 				Bind:     arm.Bind,
 				Binds:    append([]string(nil), arm.Binds...),
-				Body:     lowerExpr(arm.Body, bound, deps, enums),
+				Body:     lowerExpr(arm.Body, bound, deps, prog),
 				Stmts:    stmts,
 			}
 		}
@@ -816,6 +824,15 @@ func formatTypeRef(ref ast.TypeRef) string {
 		return ref.Name + "<" + strings.Join(parts, ", ") + ">"
 	}
 	return ref.Name
+}
+
+func resolvedCallName(prog *types.Program, call *ast.CallExpr) string {
+	if prog != nil && prog.ResolvedCalls != nil {
+		if rc, ok := prog.ResolvedCalls[call]; ok && rc != "" {
+			return rc
+		}
+	}
+	return callName(call.Callee)
 }
 
 func callName(expr ast.Expr) string {

@@ -88,20 +88,22 @@ type PolicyRule struct {
 }
 
 type TypeDecl struct {
-	Pub   bool       `json:"pub"`
-	Name  string     `json:"name"`
-	Alias TypeRef    `json:"alias"`
-	Span  lexer.Span `json:"span"`
+	Pub        bool       `json:"pub"`
+	Name       string     `json:"name"`
+	TypeParams []string   `json:"type_params,omitempty"`
+	Alias      TypeRef    `json:"alias"`
+	Span       lexer.Span `json:"span"`
 }
 
 func (d *TypeDecl) declNode()           {}
 func (d *TypeDecl) GetSpan() lexer.Span { return d.Span }
 
 type EnumDecl struct {
-	Pub      bool          `json:"pub"`
-	Name     string        `json:"name"`
-	Variants []EnumVariant `json:"variants"`
-	Span     lexer.Span    `json:"span"`
+	Pub        bool          `json:"pub"`
+	Name       string        `json:"name"`
+	TypeParams []string      `json:"type_params,omitempty"`
+	Variants   []EnumVariant `json:"variants"`
+	Span       lexer.Span    `json:"span"`
 }
 
 func (d *EnumDecl) declNode()           {}
@@ -160,6 +162,7 @@ type FuncDecl struct {
 	Speculatable bool        `json:"speculatable"`
 	Workflow     bool        `json:"workflow"`
 	Name         string      `json:"name"`
+	TypeParams   []string    `json:"type_params,omitempty"`
 	Params       []Param     `json:"params,omitempty"`
 	ReturnType   TypeRef     `json:"return_type"`
 	Caps         []string    `json:"caps,omitempty"`

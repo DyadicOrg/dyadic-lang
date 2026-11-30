@@ -275,3 +275,112 @@ workflow bad_loop(q: Str) -> Void with [WebRead, Disk] {
 		t.Fatalf("expected tainted element error inside for loop, got %v", err)
 	}
 }
+
+func TestTypeCheckerGenericsAndQualifiedImports(t *testing.T) {
+	validFiles := parseTestFiles(t, []struct {
+		name string
+		kind project.FileKind
+		src  string
+	}{
+		{
+			name: "helpers.dy",
+			kind: project.KindSource,
+			src: `module app.helpers
+pub type Box<T> = {
+  item: T,
+}
+pub enum Maybe<T> {
+  Just(T),
+  Nothing,
+}
+pub enum Either<L, R> {
+  Left(L),
+  Right(R),
+}
+pub fn wrap<T>(val: T) -> Maybe<T> {
+  Maybe.Just(val)
+}
+pub fn unbox_or<T>(m: Maybe<T>, fallback: T) -> T {
+  match m {
+    Just(v) => v,
+    Nothing => fallback,
+  }
+}
+pub fn quote_text(s: Str) -> Str {
+  "\"" + s + "\""
+}
+fn hidden_helper() -> Int {
+  7
+}
+`,
+		},
+		{
+			name: "main.dy",
+			kind: project.KindSource,
+			src: `module app.main
+import app.helpers
+fn run_demo() -> Str {
+  let b = Box { item: 41 }
+  let m = helpers.wrap(b.item + 1)
+  let n: Maybe<Int> = Maybe.Nothing
+  let pick = helpers.unbox_or(m, 0) + helpers.unbox_or(n, 5)
+  let ok: Either<Int, Str> = Either.Left(pick)
+  let label = match ok {
+    Left(v) => str(v),
+    Right(msg) => msg,
+  }
+  app.helpers.quote_text(label)
+}
+`,
+		},
+	})
+	prog, err := Check(nil, validFiles)
+	if err != nil {
+		t.Fatalf("unexpected generic/qualified check error: %v", err)
+	}
+	if len(prog.ResolvedCalls) == 0 {
+		t.Fatalf("expected ResolvedCalls to record qualified/enum calls")
+	}
+
+	// Reject mismatched generic argument type in parameterized function/enum
+	badGeneric := parseTestFiles(t, []struct {
+		name string
+		kind project.FileKind
+		src  string
+	}{{
+		name: "bad_gen.dy",
+		kind: project.KindSource,
+		src: `enum Outcome<T, E> {
+  Ok(T),
+  Err(E),
+}
+fn wrong_ok() -> Outcome<Int, Str> {
+  Outcome.Ok("not_an_int")
+}
+`,
+	}})
+	if _, err := Check(nil, badGeneric); err == nil || !strings.Contains(err.Error(), "expected Outcome<Int, Str>") {
+		t.Fatalf("expected generic return mismatch error, got %v", err)
+	}
+
+	// Reject private qualified call across module boundary
+	privQual := parseTestFiles(t, []struct {
+		name string
+		kind project.FileKind
+		src  string
+	}{
+		{
+			name: "mod_a.dy",
+			kind: project.KindSource,
+			src:  "module app.secretmod\nfn secret_op() -> Int { 9 }\n",
+		},
+		{
+			name: "mod_b.dy",
+			kind: project.KindSource,
+			src:  "module app.caller\nimport app.secretmod\nfn call_priv() -> Int { secretmod.secret_op() }\n",
+		},
+	})
+	if _, err := Check(nil, privQual); err == nil || !strings.Contains(err.Error(), "private") {
+		t.Fatalf("expected private qualified access error, got %v", err)
+	}
+}
