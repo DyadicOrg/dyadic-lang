@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/DyadicOrg/dyadic-lang/schemas/evidence.schema.json",
+  "title": "dyadic.evidence/1",
+  "type": "object",
+  "required": ["schema", "run_id", "graph", "status", "findings"],
+  "properties": {
+    "schema": { "const": "dyadic.evidence/1" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "graph": { "type": "string", "minLength": 1 },
+    "status": { "enum": ["completed", "partial", "failed"] },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["node_id", "symbol", "value_digest", "verified"],
+        "properties": {
+          "node_id": { "type": "string" },
+          "symbol": { "type": "string" },
+          "capability": { "type": "string" },
+          "value_digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "verified": { "type": "boolean" }
+        }
+      }
+    },
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["topic", "nodes", "reason"],
+        "properties": {
+          "topic": { "type": "string" },
+          "nodes": { "type": "array", "items": { "type": "string" } },
+          "reason": { "type": "string" }
+        }
+      }
+    }
+  }
+}

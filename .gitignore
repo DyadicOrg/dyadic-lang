@@ -1,0 +1,7 @@
+*.exe
+*.dyc
+*.trace.json
+/bin/
+/dist/
+/tmp/
+.DS_Store

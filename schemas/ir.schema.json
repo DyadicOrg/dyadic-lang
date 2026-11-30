@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/DyadicOrg/dyadic-lang/schemas/ir.schema.json",
+  "title": "dyadic.ir/1",
+  "type": "object",
+  "required": [
+    "schema",
+    "module",
+    "artifact_kind",
+    "system_mode",
+    "system_audit",
+    "source_sha256",
+    "review_sha256"
+  ],
+  "properties": {
+    "schema": { "const": "dyadic.ir/1" },
+    "module": { "type": "string", "minLength": 1 },
+    "artifact_kind": { "enum": ["program", "library", "workflow"] },
+    "entrypoint": { "type": "string" },
+    "system_mode": { "enum": ["enforce", "permissive", "observe"] },
+    "system_audit": { "enum": ["write_ahead", "best_effort"] },
+    "source_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "review_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "effect", "risk"],
+        "properties": {
+          "name": { "type": "string" },
+          "effect": { "type": "string" },
+          "risk": { "enum": ["read", "safe", "mutate", "danger"] },
+          "hosts": { "type": "array", "items": { "type": "string" } },
+          "paths": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "roles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "model"],
+        "properties": {
+          "name": { "type": "string" },
+          "model": { "type": "string" },
+          "fallback": { "type": "array", "items": { "type": "string" } },
+          "free_only": { "type": "boolean" }
+        }
+      }
+    },
+    "graphs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "workflow", "return_type", "nodes", "review_sha256"],
+        "properties": {
+          "name": { "type": "string" },
+          "workflow": { "type": "boolean" },
+          "return_type": { "type": "string" },
+          "result_node": { "type": "string" },
+          "review_sha256": { "type": "string" },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "content_hash", "op"],
+              "properties": {
+                "id": { "type": "string" },
+                "content_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+                "op": {
+                  "enum": [
+                    "const",
+                    "pure_call",
+                    "effect_call",
+                    "speculate_read",
+                    "agent_run",
+                    "verify_taint",
+                    "approval_gate",
+                    "branch",
+                    "return"
+                  ]
+                },
+                "symbol": { "type": "string" },
+                "capability": { "type": "string" },
+                "risk": { "enum": ["", "read", "safe", "mutate", "danger"] },
+                "speculatable": { "type": "boolean" },
+                "tainted_output": { "type": "boolean" },
+                "depends_on": { "type": "array", "items": { "type": "string" } },
+                "retry": { "type": "integer", "minimum": 0, "maximum": 5 },
+                "backoff_ms": { "type": "integer", "minimum": 0 },
+                "timeout_ms": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
