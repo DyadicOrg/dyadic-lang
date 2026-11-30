@@ -145,7 +145,7 @@ func TestRepoExamplesCompileRunAndVerify(t *testing.T) {
 	}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("run examples/research-agent failed: %s", errBuf.String())
 	}
-	if !strings.Contains(out.String(), "Audit complete for https://dyadic.app/docs") {
+	if !strings.Contains(out.String(), "Audit complete for https://dyadic.app/docs") || strings.Contains(out.String(), "[] ") {
 		t.Fatalf("unexpected research-agent output: %s", out.String())
 	}
 	if _, err := os.Stat(filepath.Join(sandbox, "reports", "audit.txt")); err != nil {
@@ -165,5 +165,37 @@ func TestRepoExamplesCompileRunAndVerify(t *testing.T) {
 				t.Fatalf("standalone_verify.py rejected research-agent CLI bundle: %v\n%s", err, string(pyOut))
 			}
 		}
+	}
+
+	// Native dyadic test runner across stdlib and all examples.
+	for _, targetDir := range []string{
+		filepath.Join(root, "std"),
+		helloDir,
+		researchDir,
+		filepath.Join(root, "examples", "wasm-math"),
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI([]string{"test", targetDir}, nil, &out, &errBuf); code != 0 {
+			t.Fatalf("dyadic test %s failed (%d):\nstdout:%s\nstderr:%s", targetDir, code, out.String(), errBuf.String())
+		}
+	}
+
+	// Build WebAssembly & bytecode targets + disassemble pure functions.
+	wasmDir := filepath.Join(root, "examples", "wasm-math")
+	wasmOut := filepath.Join(tmp, "math.wasm")
+	vmOut := filepath.Join(tmp, "math.dybc")
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"build", "-o", wasmOut, wasmDir}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("wasm build failed: %s", errBuf.String())
+	}
+	if code := runCLI([]string{"build", "--target", "vm", "-o", vmOut, wasmDir}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("vm build failed: %s", errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"disasm", wasmDir}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "fn fib(n):") {
+		t.Fatalf("disasm failed (%d): %s %s", code, out.String(), errBuf.String())
 	}
 }

@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/DyadicOrg/dyadic-lang/internal/ast"
 	"github.com/DyadicOrg/dyadic-lang/internal/blackbox"
+	"github.com/DyadicOrg/dyadic-lang/internal/format"
 	"github.com/DyadicOrg/dyadic-lang/internal/interop"
 	"github.com/DyadicOrg/dyadic-lang/internal/ir"
 	"github.com/DyadicOrg/dyadic-lang/internal/lsp"
@@ -23,9 +25,12 @@ import (
 	"github.com/DyadicOrg/dyadic-lang/internal/replay"
 	"github.com/DyadicOrg/dyadic-lang/internal/runtime"
 	"github.com/DyadicOrg/dyadic-lang/internal/types"
+	"github.com/DyadicOrg/dyadic-lang/internal/vm"
+	"github.com/DyadicOrg/dyadic-lang/internal/wasm"
+	"github.com/DyadicOrg/dyadic-lang/std"
 )
 
-const versionString = "dyadic 0.1.0 (ir=dyadic.ir/1 bundle=dyadic.blackbox.bundle/1)"
+const versionString = "dyadic 0.2.0 (ir=dyadic.ir/1 bc=dyadic.bc/1 wasm=1.0 bundle=dyadic.blackbox.bundle/1)"
 
 func main() {
 	os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -52,6 +57,10 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdBuild(rest, stdout, stderr)
 	case "run":
 		return cmdRun(rest, stdout, stderr)
+	case "test":
+		return cmdTest(rest, stdout, stderr)
+	case "disasm":
+		return cmdDisasm(rest, stdout, stderr)
 	case "inspect":
 		return cmdInspect(rest, stdout, stderr)
 	case "verify":
@@ -87,8 +96,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  check         Parse and type/capability/taint check a file or workspace")
-	fmt.Fprintln(w, "  build         Compile workspace to a dyadic.ir/1 .dyc artifact")
+	fmt.Fprintln(w, "  build         Compile workspace to .dyc (ir), .dybc (vm), or .wasm binary")
 	fmt.Fprintln(w, "  run           Execute a workspace, source file, or compiled .dyc artifact")
+	fmt.Fprintln(w, "  test          Execute embedded test blocks in a workspace or source file")
+	fmt.Fprintln(w, "  disasm        Disassemble pure functions into dyadic.bc/1 VM instructions")
 	fmt.Fprintln(w, "  inspect       Print IR graphs, capabilities, roles, budgets, and review hash")
 	fmt.Fprintln(w, "  verify        Cryptographically verify a dyadic.blackbox.bundle/1 JSON file")
 	fmt.Fprintln(w, "  replay        Diff prior IR and recorded trace against updated IR and replay safely")
@@ -127,6 +138,37 @@ func (p *paramFlags) Set(v string) error {
 	return nil
 }
 
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	var flags, pos []string
+	boolFlags := map[string]bool{}
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			boolFlags[f.Name] = true
+		}
+	})
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flags = append(flags, a)
+			name := strings.TrimLeft(a, "-")
+			if strings.ContainsRune(name, '=') {
+				continue
+			}
+			if !boolFlags[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		} else {
+			pos = append(pos, a)
+		}
+	}
+	return fs.Parse(append(flags, pos...))
+}
+
 func compileTarget(target string) (*project.Workspace, *types.Program, *ir.IRModule, error) {
 	if strings.EqualFold(filepath.Ext(target), ".dyc") {
 		mod, err := ir.ReadDYC(target)
@@ -137,13 +179,40 @@ func compileTarget(target string) (*project.Workspace, *types.Program, *ir.IRMod
 		return nil, nil, nil, err
 	}
 	parsed := make([]*ast.ModuleFile, 0, len(ws.Files))
+	loadedMods := make(map[string]bool)
 	for _, sf := range ws.Files {
 		mf, err := parser.ParseFile(sf.RelPath, sf.Kind, sf.Content)
 		if err != nil {
 			return ws, nil, nil, err
 		}
 		parsed = append(parsed, mf)
+		if mf.Module != "" {
+			loadedMods[mf.Module] = true
+		}
+		if mf.Package != nil && mf.Package.Name != "" {
+			loadedMods[mf.Package.Name] = true
+		}
 	}
+
+	// Load embedded std.* modules imported by parsed workspace files.
+	builtins := std.BuiltinModules()
+	for i := 0; i < len(parsed); i++ {
+		for _, imp := range parsed[i].Imports {
+			if loadedMods[imp.Path] {
+				continue
+			}
+			if b, ok := builtins[imp.Path]; ok {
+				loadedMods[imp.Path] = true
+				kind, _ := project.ValidateExtension(b.Path)
+				mf, err := parser.ParseFile(b.Path, kind, b.Content)
+				if err != nil {
+					return ws, nil, nil, err
+				}
+				parsed = append(parsed, mf)
+			}
+		}
+	}
+
 	prog, err := types.Check(ws, parsed)
 	if err != nil {
 		return ws, prog, nil, err
@@ -155,11 +224,55 @@ func compileTarget(target string) (*project.Workspace, *types.Program, *ir.IRMod
 	return ws, prog, mod, nil
 }
 
+func writeDiagnosticsError(stderr io.Writer, ws *project.Workspace, err error) {
+	fmt.Fprintln(stderr, err.Error())
+	if ws == nil {
+		return
+	}
+	de, ok := err.(*types.DiagnosticsError)
+	if !ok {
+		return
+	}
+	fileMap := make(map[string][]string, len(ws.Files))
+	for _, sf := range ws.Files {
+		fileMap[sf.RelPath] = strings.Split(sf.Content, "\n")
+	}
+	for _, d := range de.Diagnostics {
+		lines := fileMap[d.Span.File]
+		if d.Span.Line >= 1 && d.Span.Line <= len(lines) {
+			srcLine := lines[d.Span.Line-1]
+			col := d.Span.Col - 1
+			if col < 0 {
+				col = 0
+			}
+			length := d.Span.Length
+			if length < 1 {
+				length = 1
+			}
+			fmt.Fprintf(stderr, "  %4d | %s\n", d.Span.Line, srcLine)
+			fmt.Fprintf(stderr, "       | %s%s\n", strings.Repeat(" ", col), strings.Repeat("^", length))
+		}
+	}
+}
+
+func verifyLockfile(ws *project.Workspace, mod *ir.IRModule) error {
+	if ws == nil || ws.Lockfile == nil || len(ws.Lockfile.Packages) == 0 {
+		return errors.New("locked check requested but dyadic.lock contains no [[package]] records")
+	}
+	for _, pkg := range ws.Lockfile.Packages {
+		if pkg.Name == ws.Manifest.Package.Name && pkg.SHA256 != "" && pkg.SHA256 != mod.SourceSHA256 {
+			return fmt.Errorf("dyadic.lock source hash mismatch for %q: locked %s != current %s", pkg.Name, shortHash(pkg.SHA256), shortHash(mod.SourceSHA256))
+		}
+	}
+	return nil
+}
+
 func cmdCheck(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output JSON summary")
-	if err := fs.Parse(args); err != nil {
+	locked := fs.Bool("locked", false, "verify dyadic.lock source hashes match current workspace")
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	target := "."
@@ -171,9 +284,15 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 		if *jsonOut && prog != nil && len(prog.Diagnostics) > 0 {
 			_ = json.NewEncoder(stdout).Encode(map[string]any{"ok": false, "diagnostics": prog.Diagnostics})
 		} else {
-			fmt.Fprintln(stderr, err.Error())
+			writeDiagnosticsError(stderr, ws, err)
 		}
 		return 1
+	}
+	if *locked {
+		if err := verifyLockfile(ws, mod); err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
 	}
 	if *jsonOut {
 		_ = json.NewEncoder(stdout).Encode(map[string]any{
@@ -188,17 +307,18 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 	if ws != nil {
 		fileCount = len(ws.Files)
 	}
-	fmt.Fprintf(stdout, "ok module=%s files=%d graphs=%d caps=%d review=%s\n",
-		mod.Module, fileCount, len(mod.Graphs), len(mod.Capabilities), shortHash(mod.ReviewSHA256))
+	fmt.Fprintf(stdout, "ok module=%s files=%d graphs=%d caps=%d tests=%d review=%s\n",
+		mod.Module, fileCount, len(mod.Graphs), len(mod.Capabilities), len(mod.Tests), shortHash(mod.ReviewSHA256))
 	return 0
 }
 
 func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	outPath := fs.String("o", "", "output .dyc path")
+	outPath := fs.String("o", "", "output artifact path")
+	targetFmt := fs.String("target", "", "build target: ir (.dyc), vm (.dybc), or wasm (.wasm)")
 	writeLock := fs.Bool("lock", false, "write updated dyadic.lock")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	target := "."
@@ -207,9 +327,31 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	}
 	ws, _, mod, err := compileTarget(target)
 	if err != nil {
-		fmt.Fprintln(stderr, err.Error())
+		writeDiagnosticsError(stderr, ws, err)
 		return 1
 	}
+
+	resolvedFmt := *targetFmt
+	if resolvedFmt == "" && ws != nil && ws.Manifest.Build.Target != "" {
+		resolvedFmt = ws.Manifest.Build.Target
+	}
+	if resolvedFmt == "" {
+		resolvedFmt = "ir"
+	}
+
+	ext := ".dyc"
+	switch resolvedFmt {
+	case "ir":
+		ext = ".dyc"
+	case "vm":
+		ext = ".dybc"
+	case "wasm":
+		ext = ".wasm"
+	default:
+		fmt.Fprintf(stderr, "unsupported --target %q (expected ir, vm, or wasm)\n", resolvedFmt)
+		return 2
+	}
+
 	dest := *outPath
 	if dest == "" {
 		outDir := "build"
@@ -223,16 +365,45 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 			name = ws.Manifest.Package.Name
 		}
 		name = strings.ReplaceAll(name, ".", "-")
-		dest = filepath.Join(outDir, name+".dyc")
+		dest = filepath.Join(outDir, name+ext)
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	if err := ir.WriteDYC(dest, mod); err != nil {
-		fmt.Fprintln(stderr, err.Error())
-		return 1
+
+	switch resolvedFmt {
+	case "ir":
+		if err := ir.WriteDYC(dest, mod); err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		fmt.Fprintf(stdout, "built %s (schema=%s kind=%s review=%s)\n", dest, mod.Schema, mod.ArtifactKind, shortHash(mod.ReviewSHA256))
+	case "vm":
+		bm, err := vm.Compile(mod)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		raw, _ := json.MarshalIndent(bm, "", "  ")
+		if err := os.WriteFile(dest, append(raw, '\n'), 0o644); err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		fmt.Fprintf(stdout, "built %s (schema=%s chunks=%d)\n", dest, bm.Schema, len(bm.Chunks))
+	case "wasm":
+		wasmBytes, exports, err := wasm.Compile(mod)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if err := os.WriteFile(dest, wasmBytes, 0o644); err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		fmt.Fprintf(stdout, "built %s (wasm=1.0 bytes=%d exports=%v)\n", dest, len(wasmBytes), exports)
 	}
+
 	if *writeLock && ws != nil {
 		lock := buildLockfile(mod, ws)
 		lockPath := filepath.Join(ws.Root, "dyadic.lock")
@@ -241,7 +412,67 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	fmt.Fprintf(stdout, "built %s (schema=%s kind=%s review=%s)\n", dest, mod.Schema, mod.ArtifactKind, shortHash(mod.ReviewSHA256))
+	return 0
+}
+
+func cmdTest(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonOut := fs.Bool("json", false, "output JSON test report")
+	if err := parseFlags(fs, args); err != nil {
+		return 2
+	}
+	target := "."
+	if fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+	ws, _, mod, err := compileTarget(target)
+	if err != nil {
+		writeDiagnosticsError(stderr, ws, err)
+		return 1
+	}
+	report, runErr := runtime.RunTests(context.Background(), mod, runtime.Options{Stdout: stdout})
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(report)
+	} else {
+		for _, r := range report.Results {
+			if r.Passed {
+				fmt.Fprintf(stdout, "PASS %s\n", r.Name)
+			} else {
+				fmt.Fprintf(stdout, "FAIL %s: %s\n", r.Name, r.Error)
+			}
+		}
+		fmt.Fprintf(stdout, "tests: %d passed, %d failed\n", report.Passed, report.Failed)
+	}
+	if runErr != nil {
+		return 1
+	}
+	return 0
+}
+
+func cmdDisasm(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("disasm", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := parseFlags(fs, args); err != nil {
+		return 2
+	}
+	if fs.NArg() == 0 {
+		fmt.Fprintln(stderr, "disasm requires a source path or .dyc artifact")
+		return 2
+	}
+	_, _, mod, err := compileTarget(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	bm, err := vm.Compile(mod)
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	fmt.Fprint(stdout, vm.Disassemble(bm))
 	return 0
 }
 
@@ -258,7 +489,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	jsonOut := fs.Bool("json", false, "emit structured JSON result instead of summary text")
 	var params paramFlags
 	fs.Var(&params, "param", "parameter assignment key=value (repeatable)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
@@ -314,7 +545,7 @@ func cmdInspect(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output raw dyadic.ir/1 JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
@@ -353,7 +584,7 @@ func cmdInspect(args []string, stdout, stderr io.Writer) int {
 func cmdVerify(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
@@ -392,7 +623,7 @@ func cmdReplay(args []string, stdout, stderr io.Writer) int {
 	bundleOut := fs.String("bundle", "", "write replayed Black Box bundle JSON")
 	var params paramFlags
 	fs.Var(&params, "param", "parameter key=value (repeatable)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	if *prevPath == "" || *tracePath == "" || *nextPath == "" {
@@ -450,7 +681,7 @@ func cmdExportPOG(args []string, stdout, stderr io.Writer) int {
 	outPath := fs.String("o", "", "output JSON file (defaults to stdout)")
 	var params paramFlags
 	fs.Var(&params, "param", "parameter key=value (repeatable)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
@@ -487,7 +718,7 @@ func cmdExportPOG(args []string, stdout, stderr io.Writer) int {
 func cmdMatrixCheck(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("matrix-check", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
@@ -511,7 +742,7 @@ func cmdFmt(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("fmt", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	checkOnly := fs.Bool("check", false, "exit non-zero if any file needs formatting")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	target := "."
@@ -525,7 +756,11 @@ func cmdFmt(args []string, stdout, stderr io.Writer) int {
 	}
 	changed := 0
 	for _, sf := range ws.Files {
-		formatted := formatSource(sf.Content)
+		formatted, err := format.Source(sf.RelPath, sf.Content)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
 		if formatted != sf.Content {
 			changed++
 			if *checkOnly {
@@ -543,19 +778,6 @@ func cmdFmt(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
-}
-
-func formatSource(src string) string {
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
-	lines := strings.Split(norm, "\n")
-	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
-		lines = lines[:len(lines)-1]
-	}
-	out := make([]string, len(lines))
-	for i, ln := range lines {
-		out[i] = strings.TrimRight(ln, " \t")
-	}
-	return strings.Join(out, "\n") + "\n"
 }
 
 func cmdInit(args []string, stdout, stderr io.Writer) int {

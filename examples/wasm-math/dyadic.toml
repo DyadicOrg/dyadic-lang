@@ -1,0 +1,11 @@
+[package]
+name = "wasm-math"
+version = "0.1.0"
+entrypoint = "fib"
+license = "Apache-2.0"
+
+[build]
+target = "wasm"
+out_dir = "build"
+strict = true
+max_nodes = 16

@@ -5,7 +5,7 @@ cap Console {
   risk safe
 }
 
-fn format_greeting(target: Str) -> Str {
+pub fn format_greeting(target: Str) -> Str {
   "Hello, " + target + "!"
 }
 
@@ -13,4 +13,8 @@ workflow main() -> Str with [Console] {
   let msg = format_greeting("world")
   io.print(msg)
   msg
+}
+
+test "hello formatting" {
+  assert_eq(format_greeting("dyadic"), "Hello, dyadic!")
 }

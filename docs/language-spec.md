@@ -147,3 +147,13 @@ pub speculatable fx search(q: Str) -> Tainted<List<SearchHit>> with [WebRead] {
   net.search(q)
 }
 ```
+
+### Closures, Maps, Iteration, Pattern Matching, and Embedded Tests
+
+Pure functions, effectful functions, and workflows also support:
+
+- **Maps**: `Map<K, V>` literals (`{:}` for empty, `{ "k": v }` for entries), indexing `m["k"]`, and pure helpers (`keys`, `values`, `has_key`, `merge`).
+- **Lambdas & Pipelines**: `(x) => expr`, `(acc, x) => expr`, and single-parameter `x => expr` composable with `|>` pipelines (`map`, `filter`, `fold`, `any`, `all`).
+- **Bounded Loops**: `for item in collection { ... }` and `for idx, item in collection { ... }` (taint propagates onto element bindings automatically).
+- **Algebraic Enums & Exhaustive `match`**: Constructors like `Outcome.Ok(val)` and qualified pattern arms (`Outcome.Ok(v) => ...`, literal arms, `_ => ...`, block arms `{ ... }`).
+- **Embedded Tests (`test`)**: Top-level `test "description" { assert_eq(...) }` blocks executed by `dyadic test` across pure functions and sandboxed workflows.

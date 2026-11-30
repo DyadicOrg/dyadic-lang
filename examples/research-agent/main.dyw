@@ -1,3 +1,23 @@
+module research.main
+
+import research.contracts
+import research.search
+import std.verify
+import std.text
+
+enum ReviewOutcome {
+  Clean(Str),
+  Empty(Str),
+}
+
+fn classify_content(text: Str) -> ReviewOutcome {
+  if non_empty(text) {
+    ReviewOutcome.Clean(text)
+  } else {
+    ReviewOutcome.Empty("no content retrieved")
+  }
+}
+
 workflow audit_release(url: Str) -> AuditReport
   with [WebRead, WorkspaceWrite, MemRead, MemWrite, Console]
   within default
@@ -9,7 +29,11 @@ workflow audit_release(url: Str) -> AuditReport
 
   let page = web_fetch(url) retry 2 backoff 100ms timeout 5s
   let clean = verify(page) when len(page) > 0
-  let analysis = agent.run(Analyst, clean)
+  let verdict = match classify_content(clean) {
+    ReviewOutcome.Clean(body) => "[" + digest_tag(body) + "] " + body,
+    ReviewOutcome.Empty(reason) => reason,
+  }
+  let analysis = agent.run(Analyst, verdict)
 
   require approval("Persist verified audit report") for WorkspaceWrite
   fs.write("reports/audit.txt", analysis)
@@ -22,4 +46,13 @@ workflow audit_release(url: Str) -> AuditReport
     summary: analysis,
     persisted_note: "reports/audit.txt",
   }
+}
+
+test "classify non-empty review content" {
+  let out = classify_content("verified docs")
+  let tag = match out {
+    ReviewOutcome.Clean(s) => digest_tag(s),
+    ReviewOutcome.Empty(r) => r,
+  }
+  assert_eq(len(tag), 12)
 }

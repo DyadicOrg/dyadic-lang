@@ -14,16 +14,23 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - name: Check formatting
         run: test -z "$(gofmt -l .)"
       - name: Vet
         run: go vet ./...
-      - name: Run test suite
-        run: go test -race -v ./...
-      - name: Build CLI and verify examples
+      - name: Run test suite with race detector
+        run: go test -race -count=1 -v ./...
+      - name: Build CLI and verify stdlib and examples
         run: |
           go build -o dyadic ./cmd/dyadic
-          ./dyadic check std/core.dyt
+          ./dyadic test std
+          ./dyadic test examples/hello
+          ./dyadic test examples/research-agent
+          ./dyadic test examples/wasm-math
+          ./dyadic fmt --check examples
           ./dyadic check examples/hello
           ./dyadic build examples/hello -o /tmp/hello.dyc
           ./dyadic run /tmp/hello.dyc --bundle /tmp/hello.bundle.json
@@ -32,3 +39,6 @@ jobs:
           ./dyadic build examples/research-agent -o /tmp/research.dyc
           ./dyadic run /tmp/research.dyc --sandbox /tmp/sandbox --approve --param url=https://dyadic.app/docs --bundle /tmp/research.bundle.json
           ./dyadic verify /tmp/research.bundle.json
+          ./dyadic build examples/wasm-math -o /tmp/math.wasm
+          ./dyadic build examples/wasm-math --target vm -o /tmp/math.dybc
+          ./dyadic disasm examples/wasm-math
