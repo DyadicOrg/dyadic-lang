@@ -315,7 +315,11 @@ func evalExpr(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[st
 			branch = expr.Then
 		}
 		local := cloneMap(env)
-		last, _, err := execStmts(ctx, sess, g, funcs, enums, branch, local, futures, depth)
+		last, returned, err := execStmts(ctx, sess, g, funcs, enums, branch, local, futures, depth)
+		mergeAssigned(env, local, branch, nil)
+		if returned && err == nil {
+			return returnSignal{value: last}, nil
+		}
 		return last, err
 	case "match":
 		subj, err := evalExpr(ctx, sess, g, funcs, enums, *expr.Cond, env, futures, depth)
@@ -332,7 +336,11 @@ func evalExpr(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[st
 				local[k] = v
 			}
 			if len(arm.Stmts) > 0 {
-				val, _, err := execStmts(ctx, sess, g, funcs, enums, arm.Stmts, local, futures, depth)
+				val, returned, err := execStmts(ctx, sess, g, funcs, enums, arm.Stmts, local, futures, depth)
+				mergeAssigned(env, local, arm.Stmts, binds)
+				if returned && err == nil {
+					return returnSignal{value: val}, nil
+				}
 				return val, err
 			}
 			return evalExpr(ctx, sess, g, funcs, enums, arm.Body, local, futures, depth)
@@ -378,6 +386,27 @@ func matchPattern(arm ir.IRMatchArm, subj any) (bool, map[string]any) {
 		return asBool(subj) == (arm.Pattern == "true"), nil
 	}
 	return asString(subj) == arm.Pattern, nil
+}
+
+type returnSignal struct {
+	value any
+}
+
+func mergeAssigned(outer, inner map[string]any, stmts []ir.IRStmt, shadowed map[string]any) {
+	redeclared := make(map[string]bool, len(shadowed))
+	for k := range shadowed {
+		redeclared[k] = true
+	}
+	for _, st := range stmts {
+		if st.Kind == "let" && st.Name != "" {
+			redeclared[st.Name] = true
+		}
+	}
+	for k := range outer {
+		if !redeclared[k] {
+			outer[k] = inner[k]
+		}
+	}
 }
 
 func execStmts(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[string]ir.IRFunction, enums map[string]ir.IREnum, stmts []ir.IRStmt, local map[string]any, futures map[string]any, depth int) (any, bool, error) {
@@ -433,6 +462,9 @@ func execStmts(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[s
 				if err != nil {
 					return nil, false, err
 				}
+				if sig, isRet := v.(returnSignal); isRet {
+					return sig.value, true, nil
+				}
 				last = v
 			}
 		}
@@ -465,6 +497,9 @@ func evalPureFunction(funcs map[string]ir.IRFunction, enums map[string]ir.IREnum
 		}
 	}
 	val, _, err := execStmts(context.Background(), nil, nil, funcs, enums, fn.Body, local, nil, depth+1)
+	if sig, ok := val.(returnSignal); ok {
+		val = sig.value
+	}
 	return val, err
 }
 
@@ -658,11 +693,16 @@ func callPureOrBuiltinWithCtx(ctx context.Context, sess *runSession, g *ir.IRGra
 		lo, hi := clampSlice(int(sIdx), int(eIdx), len(items))
 		return append([]any(nil), items[lo:hi]...), nil
 	case "range":
-		if len(args) < 2 {
+		if len(args) == 0 {
 			return []any{}, nil
 		}
-		start, _ := asInt64(args[0])
-		end, _ := asInt64(args[1])
+		var start, end int64
+		if len(args) == 1 {
+			end, _ = asInt64(args[0])
+		} else {
+			start, _ = asInt64(args[0])
+			end, _ = asInt64(args[1])
+		}
 		if end-start > 10000 {
 			return nil, errors.New("range size exceeds 10000 bound")
 		}
@@ -864,6 +904,12 @@ func callPureOrBuiltinWithCtx(ctx context.Context, sess *runSession, g *ir.IRGra
 	if fn, ok := funcs[name]; ok {
 		return evalPureFunction(funcs, enums, fn, args, depth+1)
 	}
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 {
+		shortName := name[dot+1:]
+		if fn, ok := funcs[shortName]; ok {
+			return evalPureFunction(funcs, enums, fn, args, depth+1)
+		}
+	}
 	return nil, fmt.Errorf("unknown pure function %q", name)
 }
 
@@ -933,12 +979,52 @@ func evalBinary(op string, l, r any) (any, error) {
 		rj, _ := blackbox.CanonicalString(r)
 		return lj != rj, nil
 	case "<":
+		if ls, ok := l.(string); ok {
+			if rs, ok2 := r.(string); ok2 {
+				return ls < rs, nil
+			}
+		}
+		if li, lok := asInt64(l); lok {
+			if ri, rok := asInt64(r); rok {
+				return li < ri, nil
+			}
+		}
 		return asFloat64(l) < asFloat64(r), nil
 	case "<=":
+		if ls, ok := l.(string); ok {
+			if rs, ok2 := r.(string); ok2 {
+				return ls <= rs, nil
+			}
+		}
+		if li, lok := asInt64(l); lok {
+			if ri, rok := asInt64(r); rok {
+				return li <= ri, nil
+			}
+		}
 		return asFloat64(l) <= asFloat64(r), nil
 	case ">":
+		if ls, ok := l.(string); ok {
+			if rs, ok2 := r.(string); ok2 {
+				return ls > rs, nil
+			}
+		}
+		if li, lok := asInt64(l); lok {
+			if ri, rok := asInt64(r); rok {
+				return li > ri, nil
+			}
+		}
 		return asFloat64(l) > asFloat64(r), nil
 	case ">=":
+		if ls, ok := l.(string); ok {
+			if rs, ok2 := r.(string); ok2 {
+				return ls >= rs, nil
+			}
+		}
+		if li, lok := asInt64(l); lok {
+			if ri, rok := asInt64(r); rok {
+				return li >= ri, nil
+			}
+		}
 		return asFloat64(l) >= asFloat64(r), nil
 	case "&&", "and":
 		return asBool(l) && asBool(r), nil

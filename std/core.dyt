@@ -11,6 +11,16 @@ pub enum Outcome {
   Fatal(Str),
 }
 
+pub enum Option<T> {
+  Some(T),
+  None,
+}
+
+pub enum Result<T, E> {
+  Ok(T),
+  Err(E),
+}
+
 pub cap Console {
   effect io.write
   risk safe

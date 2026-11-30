@@ -1,0 +1,163 @@
+module std.selfhost
+
+pub enum TokenKind {
+  Keyword,
+  Ident,
+  IntLit,
+  StrLit,
+  Op,
+  Punct,
+}
+
+pub type Token = {
+  kind: TokenKind,
+  lexeme: Str,
+  pos: Int,
+}
+
+fn char_at(src: Str, i: Int) -> Str {
+  if i >= 0 && i < len(src) {
+    slice(src, i, i + 1)
+  } else {
+    ""
+  }
+}
+
+fn is_ws(ch: Str) -> Bool {
+  ch == " " || ch == "\t" || ch == "\n" || ch == "\r"
+}
+
+fn is_digit(ch: Str) -> Bool {
+  len(ch) == 1 && ch >= "0" && ch <= "9"
+}
+
+fn is_alpha(ch: Str) -> Bool {
+  len(ch) == 1 && ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch == "_")
+}
+
+fn is_alnum(ch: Str) -> Bool {
+  is_alpha(ch) || is_digit(ch)
+}
+
+fn is_keyword(word: Str) -> Bool {
+  let kws = ["fn", "fx", "workflow", "let", "if", "else", "for", "in", "match", "return", "type", "enum", "cap", "role", "agent", "pub", "with", "when", "test", "true", "false"]
+  contains(kws, word)
+}
+
+fn scan_ident_end(src: Str, i: Int) -> Int {
+  if i >= len(src) || !is_alnum(char_at(src, i)) {
+    i
+  } else {
+    scan_ident_end(src, i + 1)
+  }
+}
+
+fn scan_digits_end(src: Str, i: Int) -> Int {
+  if i >= len(src) || !is_digit(char_at(src, i)) {
+    i
+  } else {
+    scan_digits_end(src, i + 1)
+  }
+}
+
+fn scan_line_end(src: Str, i: Int) -> Int {
+  if i >= len(src) || char_at(src, i) == "\n" {
+    i
+  } else {
+    scan_line_end(src, i + 1)
+  }
+}
+
+fn scan_string_end(src: Str, i: Int) -> Int {
+  if i >= len(src) {
+    i
+  } else {
+    let ch = char_at(src, i)
+    if ch == "\\" {
+      scan_string_end(src, i + 2)
+    } else if ch == "\"" {
+      i + 1
+    } else {
+      scan_string_end(src, i + 1)
+    }
+  }
+}
+
+fn is_two_char_op(two: Str) -> Bool {
+  two == "->" || two == "=>" || two == "|>" || two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||"
+}
+
+pub fn token_tag(kind: TokenKind) -> Str {
+  match kind {
+    TokenKind.Keyword => "kw",
+    TokenKind.Ident => "id",
+    TokenKind.IntLit => "int",
+    TokenKind.StrLit => "str",
+    TokenKind.Op => "op",
+    TokenKind.Punct => "punct",
+  }
+}
+
+pub fn scan_tokens(src: Str) -> List<Token> {
+  let tokens: List<Token> = []
+  let i = 0
+  let n = len(src)
+  for _step in range(0, n) {
+    if i < n {
+      let ch = char_at(src, i)
+      let two = slice(src, i, i + 2)
+      if is_ws(ch) {
+        i = i + 1
+      } else if ch == "#" || two == "//" {
+        i = scan_line_end(src, i)
+      } else if is_alpha(ch) {
+        let end_i = scan_ident_end(src, i + 1)
+        let word = slice(src, i, end_i)
+        let k = if is_keyword(word) {
+          TokenKind.Keyword
+        } else {
+          TokenKind.Ident
+        }
+        tokens = push(tokens, Token { kind: k, lexeme: word, pos: i })
+        i = end_i
+      } else if is_digit(ch) {
+        let end_i = scan_digits_end(src, i + 1)
+        tokens = push(tokens, Token { kind: TokenKind.IntLit, lexeme: slice(src, i, end_i), pos: i })
+        i = end_i
+      } else if ch == "\"" {
+        let end_i = scan_string_end(src, i + 1)
+        tokens = push(tokens, Token { kind: TokenKind.StrLit, lexeme: slice(src, i, end_i), pos: i })
+        i = end_i
+      } else if is_two_char_op(two) {
+        tokens = push(tokens, Token { kind: TokenKind.Op, lexeme: two, pos: i })
+        i = i + 2
+      } else if ch == "+" || ch == "-" || ch == "*" || ch == "/" || ch == "%" || ch == "=" || ch == "<" || ch == ">" || ch == "!" {
+        tokens = push(tokens, Token { kind: TokenKind.Op, lexeme: ch, pos: i })
+        i = i + 1
+      } else {
+        tokens = push(tokens, Token { kind: TokenKind.Punct, lexeme: ch, pos: i })
+        i = i + 1
+      }
+    }
+  }
+  tokens
+}
+
+pub fn count_keywords(src: Str) -> Int {
+  scan_tokens(src) |> filter(t => token_tag(t.kind) == "kw") |> len()
+}
+
+test "std.selfhost Dyadic tokenizer scans functions pipelines and literals" {
+  let sample = "pub fn add(x: Int) -> Int { let y = x |> inc(); return y + 1 }"
+  let toks = scan_tokens(sample)
+  assert(len(toks) > 15)
+  assert_eq(token_tag(toks[0].kind), "kw")
+  assert_eq(toks[0].lexeme, "pub")
+  assert_eq(toks[1].lexeme, "fn")
+  assert_eq(toks[2].lexeme, "add")
+  assert_eq(token_tag(toks[2].kind), "id")
+  assert_eq(count_keywords(sample), 4)
+  let str_toks = scan_tokens("let name = \"dyadic\"")
+  assert_eq(len(str_toks), 4)
+  assert_eq(token_tag(str_toks[3].kind), "str")
+}

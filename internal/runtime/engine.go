@@ -130,17 +130,19 @@ type ApprovalHandler func(capName, reason string) bool
 type AgentHandler func(ctx context.Context, role ir.IRRole, agent ir.IRAgent, input string) (string, error)
 
 type Options struct {
-	RunID         string
-	Tenant        string
-	SandboxDir    string
-	MemoryPath    string
-	Stdout        io.Writer
-	AllowNetwork  bool
-	AutoApprove   bool
-	MockResponses map[string]string
-	ApprovalFunc  ApprovalHandler
-	AgentFunc     AgentHandler
-	PresetOutputs map[string]any // optional preserved outputs during selective replay
+	RunID          string
+	Tenant         string
+	SandboxDir     string
+	MemoryPath     string
+	LedgerPath     string
+	IdempotencyKey string
+	Stdout         io.Writer
+	AllowNetwork   bool
+	AutoApprove    bool
+	MockResponses  map[string]string
+	ApprovalFunc   ApprovalHandler
+	AgentFunc      AgentHandler
+	PresetOutputs  map[string]any // optional preserved outputs during selective replay
 }
 
 type runSession struct {
@@ -154,6 +156,7 @@ type runSession struct {
 	rulesByID map[string]string
 	recorder  *blackbox.Recorder
 	memory    *MemoryStore
+	ledger    *IdempotencyLedger
 	budget    *BudgetTracker
 	nestedSeq atomic.Int64
 	mu        sync.Mutex
@@ -213,6 +216,10 @@ func Run(ctx context.Context, mod *ir.IRModule, graphName string, params map[str
 	if err != nil {
 		return nil, err
 	}
+	ledger, err := LoadLedger(opts.LedgerPath)
+	if err != nil {
+		return nil, err
+	}
 
 	capsByID := make(map[string]ir.IRCap, len(mod.Capabilities))
 	for _, c := range mod.Capabilities {
@@ -249,6 +256,7 @@ func Run(ctx context.Context, mod *ir.IRModule, graphName string, params map[str
 		rulesByID: rulesByID,
 		recorder:  rec,
 		memory:    mem,
+		ledger:    ledger,
 		budget:    tracker,
 		approved:  make(map[string]bool),
 		seenTopic: make(map[string][]EvidenceFinding),
@@ -397,6 +405,29 @@ func (s *runSession) executeGraph(ctx context.Context, g ir.IRGraph, params map[
 					Status:      "reused",
 					Output:      cached,
 				}
+				continue
+			}
+		}
+		if isRoot && s.ledger != nil {
+			if cached, ok := s.ledger.Lookup(s.ledgerCursorKey(g.Name), n.ContentHash); ok {
+				futures[n.ID] = cached
+				traces[n.ID] = NodeTrace{
+					ID:          n.ID,
+					Bind:        n.Bind,
+					ContentHash: n.ContentHash,
+					Op:          n.Op,
+					Symbol:      n.Symbol,
+					Capability:  n.Capability,
+					Risk:        n.Risk,
+					Status:      "idempotent_reused",
+					Output:      cached,
+				}
+				_, _, _ = s.recorder.Record(blackbox.EventInput{
+					Type:   "node.idempotent_hit",
+					Status: "ok",
+					Name:   n.ID,
+					Attrs:  map[string]any{"node_hash": n.ContentHash, "symbol": n.Symbol},
+				})
 				continue
 			}
 		}
@@ -676,6 +707,13 @@ func (s *runSession) executeNode(
 	if n.Op == "speculate_read" || n.Op == "agent_run" || n.Op == "verify_taint" {
 		s.recordFinding(n, args, out)
 	}
+	if s.ledger != nil {
+		if err := s.ledger.Record(s.ledgerCursorKey(g.Name), n.ID, n.ContentHash, n.Symbol, out); err != nil {
+			tr.Status = "failed"
+			tr.Error = "idempotency ledger write failed: " + err.Error()
+			return tr, err
+		}
+	}
 
 	return tr, nil
 }
@@ -769,6 +807,87 @@ func (s *runSession) dispatchHostBuiltin(ctx context.Context, n ir.IRNode, args 
 			return nil, err
 		}
 		return nil, os.WriteFile(target, []byte(asString(args[1])), 0o644)
+
+	case "workspace.read_lines":
+		if len(args) < 1 {
+			return nil, errors.New("workspace.read_lines expects (path)")
+		}
+		target, err := s.resolveSafePath(capSpec, asString(args[0]))
+		if err != nil {
+			return nil, err
+		}
+		b, err := os.ReadFile(target)
+		if err != nil {
+			return nil, err
+		}
+		text := strings.ReplaceAll(string(b), "\r\n", "\n")
+		if text == "" {
+			return []any{}, nil
+		}
+		lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+		out := make([]any, len(lines))
+		for i, ln := range lines {
+			out[i] = ln
+		}
+		return out, nil
+
+	case "workspace.patch":
+		if len(args) < 3 {
+			return nil, errors.New("workspace.patch expects (path, old_text, new_text)")
+		}
+		relPath := asString(args[0])
+		oldText := asString(args[1])
+		newText := asString(args[2])
+		if oldText == "" {
+			return nil, errors.New("workspace.patch requires non-empty old_text")
+		}
+		target, err := s.resolveSafePath(capSpec, relPath)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := os.ReadFile(target)
+		if err != nil {
+			return nil, err
+		}
+		content := string(raw)
+		count := strings.Count(content, oldText)
+		if count == 0 {
+			return nil, fmt.Errorf("workspace.patch target snippet not found in %q", relPath)
+		}
+		if count > 1 {
+			return nil, fmt.Errorf("workspace.patch target snippet is ambiguous (%d matches) in %q", count, relPath)
+		}
+		updated := strings.Replace(content, oldText, newText, 1)
+		tmp, err := os.CreateTemp(filepath.Dir(target), ".dyadic-patch-*.tmp")
+		if err != nil {
+			return nil, err
+		}
+		tmpPath := tmp.Name()
+		if _, err := tmp.WriteString(updated); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return nil, err
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return nil, err
+		}
+		if err := os.Rename(tmpPath, target); err != nil {
+			_ = os.Remove(tmpPath)
+			return nil, err
+		}
+		afterDigest := sha256Hex([]byte(updated))
+		_, _, _ = s.recorder.Record(blackbox.EventInput{
+			Type:   "workspace.patched",
+			Status: "ok",
+			Name:   relPath,
+			Attrs: map[string]any{
+				"node":          n.ID,
+				"sha256_before": sha256Hex(raw),
+				"sha256_after":  afterDigest,
+			},
+		})
+		return afterDigest, nil
 
 	case "memory.read":
 		if len(args) < 2 {
@@ -1061,6 +1180,13 @@ func callOpenAICompatible(ctx context.Context, endpoint, apiKey, model, systemPr
 	return parsed.Choices[0].Message.Content, nil
 }
 
+func (s *runSession) ledgerCursorKey(graphName string) string {
+	if s.opts.IdempotencyKey != "" {
+		return s.opts.IdempotencyKey
+	}
+	return s.mod.Module + "::" + graphName
+}
+
 func (s *runSession) recorderRunID() string {
 	if s.opts.RunID != "" {
 		return s.opts.RunID
@@ -1138,9 +1264,9 @@ func (s *runSession) tryNestedEffectCall(ctx context.Context, g ir.IRGraph, symb
 		accepted = []string{"io.write", "io.print", "io"}
 	case "net.fetch", "net.search":
 		accepted = []string{"net.read", "net"}
-	case "fs.read":
+	case "fs.read", "workspace.read_lines":
 		accepted = []string{"fs.read", "fs"}
-	case "fs.write":
+	case "fs.write", "workspace.patch":
 		accepted = []string{"fs.write", "fs"}
 	case "memory.read", "memory.list":
 		accepted = []string{"memory.read", "memory"}
@@ -1200,6 +1326,11 @@ func estimateOpCost(op, symbol string) float64 {
 	default:
 		return 0
 	}
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func argsDigest(args []any) string {

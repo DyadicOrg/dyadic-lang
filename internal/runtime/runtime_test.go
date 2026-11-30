@@ -280,3 +280,132 @@ workflow fail_free_only() -> Str with [WebRead] {
 		t.Fatalf("expected free_only violation error, got %v", err)
 	}
 }
+
+func TestWorkspacePatchReadLinesAndDurableIdempotency(t *testing.T) {
+	src := `module demo.workspace
+
+cap DiskRead {
+  effect fs.read
+  paths ["notes/**"]
+  risk read
+}
+
+cap DiskWrite {
+  effect fs.write
+  paths ["notes/**"]
+  risk mutate
+}
+
+workflow edit_note() -> Str with [DiskRead, DiskWrite] {
+  fs.write("notes/plan.md", "alpha\nbeta\ngamma\n")
+  let digest = workspace.patch("notes/plan.md", "beta", "BETA_PATCHED")
+  let lines = workspace.read_lines("notes/plan.md")
+  lines[1] + ":" + slice(digest, 0, 8)
+}
+`
+	mod := compileProgram(t, src)
+	sandbox := t.TempDir()
+	res, err := Run(context.Background(), mod, "edit_note", nil, Options{
+		SandboxDir:  sandbox,
+		AutoApprove: true,
+	})
+	if err != nil {
+		t.Fatalf("workspace patch workflow failed: %v", err)
+	}
+	outStr, _ := res.Output.(string)
+	if !strings.HasPrefix(outStr, "BETA_PATCHED:") {
+		t.Fatalf("expected patched line prefix BETA_PATCHED:, got %q", outStr)
+	}
+
+	var sawPatched bool
+	for _, ev := range res.Bundle.Events {
+		if strings.Contains(ev.Canonical, "workspace.patched") {
+			sawPatched = true
+			break
+		}
+	}
+	if !sawPatched {
+		t.Fatalf("expected workspace.patched Black Box event")
+	}
+
+	// Ambiguous or missing snippets must fail without corrupting file
+	badSrc := `module demo.badpatch
+cap DiskWrite {
+  effect fs.write
+  paths ["notes/**"]
+  risk mutate
+}
+workflow dup_patch() -> Str with [DiskWrite] {
+  fs.write("notes/dup.txt", "same\nsame\n")
+  workspace.patch("notes/dup.txt", "same", "changed")
+}
+`
+	if _, err := Run(context.Background(), compileProgram(t, badSrc), "dup_patch", nil, Options{
+		SandboxDir:  sandbox,
+		AutoApprove: true,
+	}); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguous patch error, got %v", err)
+	}
+
+	// Durable idempotency ledger skips re-executing already-committed nodes for same key
+	idemSrc := `module demo.idem
+cap WebRead {
+  effect net.read
+  risk read
+}
+role r {
+  model: "dyadic/reason-v1"
+}
+workflow step() -> Str with [WebRead] {
+  agent Worker using role.r with [WebRead] { instructions: "Compute once." }
+  agent.run(Worker, "payload")
+}
+`
+	idemMod := compileProgram(t, idemSrc)
+	ledgerPath := filepath.Join(t.TempDir(), "idempotency.json")
+	calls := 0
+	runOpts := func(key string) Options {
+		return Options{
+			SandboxDir:     sandbox,
+			LedgerPath:     ledgerPath,
+			IdempotencyKey: key,
+			AgentFunc: func(ctx context.Context, role ir.IRRole, agent ir.IRAgent, input string) (string, error) {
+				calls++
+				return "computed-" + string(rune('0'+calls)), nil
+			},
+		}
+	}
+
+	first, err := Run(context.Background(), idemMod, "step", nil, runOpts("cursor-1"))
+	if err != nil {
+		t.Fatalf("first idempotent run failed: %v", err)
+	}
+	second, err := Run(context.Background(), idemMod, "step", nil, runOpts("cursor-1"))
+	if err != nil {
+		t.Fatalf("second idempotent run failed: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected agent.run to execute once with durable idempotency, ran %d times", calls)
+	}
+	if second.Output != first.Output {
+		t.Fatalf("expected idempotent output %v == %v", second.Output, first.Output)
+	}
+	var sawHit bool
+	for _, ev := range second.Bundle.Events {
+		if strings.Contains(ev.Canonical, "node.idempotent_hit") {
+			sawHit = true
+			break
+		}
+	}
+	if !sawHit {
+		t.Fatalf("expected node.idempotent_hit Black Box event on replay")
+	}
+
+	third, err := Run(context.Background(), idemMod, "step", nil, runOpts("cursor-2"))
+	if err != nil {
+		t.Fatalf("fresh key run failed: %v", err)
+	}
+	if calls != 2 || third.Output == first.Output {
+		t.Fatalf("expected new idempotency key to re-execute cleanly, calls=%d out=%v", calls, third.Output)
+	}
+}

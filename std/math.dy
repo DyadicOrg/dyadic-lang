@@ -1,0 +1,59 @@
+module std.math
+
+pub fn abs(x: Int) -> Int {
+  if x < 0 {
+    -x
+  } else {
+    x
+  }
+}
+
+pub fn clamp(x: Int, lo: Int, hi: Int) -> Int {
+  if x < lo {
+    lo
+  } else if x > hi {
+    hi
+  } else {
+    x
+  }
+}
+
+pub fn pow(base: Int, exp: Int) -> Int {
+  let acc = 1
+  for _i in range(0, exp) {
+    acc = acc * base
+  }
+  acc
+}
+
+pub fn factorial(n: Int) -> Int {
+  let acc = 1
+  for k in range(1, n + 1) {
+    acc = acc * k
+  }
+  acc
+}
+
+pub fn sum_to(n: Int) -> Int {
+  let acc = 0
+  for k in range(1, n + 1) {
+    acc = acc + k
+  }
+  acc
+}
+
+pub fn lerp(a: Float, b: Float, t: Float) -> Float {
+  a + (b - a) * t
+}
+
+test "std.math arithmetic and bounded loops" {
+  assert_eq(abs(-42), 42)
+  assert_eq(abs(9), 9)
+  assert_eq(clamp(15, 0, 10), 10)
+  assert_eq(clamp(-3, 0, 10), 0)
+  assert_eq(clamp(5, 0, 10), 5)
+  assert_eq(pow(2, 10), 1024)
+  assert_eq(factorial(6), 720)
+  assert_eq(sum_to(10), 55)
+  assert(lerp(0.0, 10.0, 0.25) == 2.5)
+}
