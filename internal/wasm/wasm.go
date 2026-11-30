@@ -1,82 +1,232 @@
-// Package wasm compiles pure deterministic Dyadic numeric and boolean functions
-// directly into binary WebAssembly 1.0 (.wasm) modules with zero external toolchain dependencies.
+// Package wasm compiles pure deterministic Dyadic functions (Int, Float, Bool, Str,
+// and bounded loops) directly into binary WebAssembly 1.0 (.wasm) modules with zero
+// external toolchain dependencies.
 package wasm
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 
 	"github.com/DyadicOrg/dyadic-lang/internal/ir"
 )
 
-type wasmFunc struct {
-	IR        ir.IRFunction
-	Index     uint32
-	TypeIndex uint32
-	Locals    []string
-	LocalSlot map[string]uint32
+const (
+	wasmTypeI32 byte = 0x7F
+	wasmTypeI64 byte = 0x7E
+	wasmTypeF64 byte = 0x7C
+
+	staticDataBase uint32 = 64
+)
+
+type wasmLocal struct {
+	Name string
+	Type byte
 }
 
-// Compile compiles eligible pure integer/boolean functions in mod into binary WebAssembly 1.0 bytes.
+type wasmFunc struct {
+	IR            ir.IRFunction
+	Index         uint32
+	TypeIndex     uint32
+	Locals        []wasmLocal
+	LocalSlot     map[string]uint32
+	LocalKind     map[string]string // "i64" | "f64" | "str" | "bool"
+	StringInterns map[string]internedStr
+	FuncIndex     map[string]uint32
+	FnByName      map[string]ir.IRFunction
+	StrConcatIdx  uint32
+	StrEqIdx      uint32
+}
+
+type internedStr struct {
+	Offset uint32
+	Length uint32
+}
+
+// Compile compiles eligible pure functions in mod into binary WebAssembly 1.0 bytes.
 func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 	if mod == nil {
 		return nil, nil, errors.New("nil IR module")
 	}
 
 	var fns []ir.IRFunction
+	eligible := make(map[string]ir.IRFunction)
 	for _, f := range mod.Functions {
 		if !f.Effectful && isWasmEligible(f) {
 			fns = append(fns, f)
+			eligible[f.Name] = f
 		}
 	}
+
+	// Filter to fixed point so eligible functions calling non-Wasm functions don't abort build.
+	for {
+		changed := false
+		filtered := make([]ir.IRFunction, 0, len(fns))
+		nextEligible := make(map[string]ir.IRFunction, len(fns))
+		for _, f := range fns {
+			if allCallsAvailable(f.Body, eligible) {
+				filtered = append(filtered, f)
+				nextEligible[f.Name] = f
+			} else {
+				changed = true
+			}
+		}
+		fns = filtered
+		eligible = nextEligible
+		if !changed {
+			break
+		}
+	}
+
 	if len(fns) == 0 {
-		return nil, nil, errors.New("no pure i64/Bool functions eligible for WebAssembly codegen")
+		return nil, nil, errors.New("no pure Int/Float/Bool/Str functions eligible for WebAssembly codegen")
 	}
 	sort.Slice(fns, func(i, j int) bool { return fns[i].Name < fns[j].Name })
 
+	// Collect interned strings and decide whether linear memory / string helpers are required.
+	stringPool := make(map[string]internedStr)
+	var staticData bytes.Buffer
+	needMemory := false
+
+	internString := func(s string) {
+		if _, ok := stringPool[s]; ok {
+			return
+		}
+		off := staticDataBase + uint32(staticData.Len())
+		staticData.WriteString(s)
+		stringPool[s] = internedStr{Offset: off, Length: uint32(len(s))}
+	}
+
+	for _, f := range fns {
+		if f.ReturnType == "Str" {
+			needMemory = true
+		}
+		for _, p := range f.Params {
+			if p.Type == "Str" {
+				needMemory = true
+			}
+		}
+		if scanStrings(f.Body, internString) {
+			needMemory = true
+		}
+	}
+
+	// Align heapStart to 8 bytes after staticDataBase + staticData.
+	heapStart := uint64(staticDataBase) + uint64(staticData.Len())
+	heapStart = (heapStart + 7) &^ uint64(7)
+	if heapStart < 64 {
+		heapStart = 64
+	}
+
 	funcIndex := make(map[string]uint32, len(fns))
 	compiled := make([]*wasmFunc, len(fns))
+	strConcatIdx := uint32(len(fns))
+	strEqIdx := uint32(len(fns) + 1)
+
 	for i, f := range fns {
 		funcIndex[f.Name] = uint32(i)
 		wf := &wasmFunc{
-			IR:        f,
-			Index:     uint32(i),
-			TypeIndex: uint32(i),
-			LocalSlot: make(map[string]uint32),
+			IR:            f,
+			Index:         uint32(i),
+			TypeIndex:     uint32(i),
+			LocalSlot:     make(map[string]uint32),
+			LocalKind:     make(map[string]string),
+			StringInterns: stringPool,
+			FuncIndex:     funcIndex,
+			FnByName:      eligible,
+			StrConcatIdx:  strConcatIdx,
+			StrEqIdx:      strEqIdx,
 		}
 		for _, p := range f.Params {
 			slot := uint32(len(wf.Locals))
-			wf.Locals = append(wf.Locals, p.Name)
+			valType := wasmTypeOf(p.Type)
+			wf.Locals = append(wf.Locals, wasmLocal{Name: p.Name, Type: valType})
 			wf.LocalSlot[p.Name] = slot
+			wf.LocalKind[p.Name] = semanticKindOf(p.Type)
 		}
 		compiled[i] = wf
 	}
 
+	totalFuncs := len(compiled)
+	helperTypeIdx := uint32(len(compiled))
+	if needMemory {
+		totalFuncs += 2 // __str_concat, __str_eq sharing type (i64, i64) -> i64
+	}
+
 	// 1. Type Section (id = 1)
 	var typeSec bytes.Buffer
-	writeULEB128(&typeSec, uint64(len(compiled)))
+	numTypes := len(compiled)
+	if needMemory {
+		numTypes++
+	}
+	writeULEB128(&typeSec, uint64(numTypes))
 	for _, wf := range compiled {
 		typeSec.WriteByte(0x60) // func type
 		writeULEB128(&typeSec, uint64(len(wf.IR.Params)))
-		for range wf.IR.Params {
-			typeSec.WriteByte(0x7E) // i64
+		for _, p := range wf.IR.Params {
+			typeSec.WriteByte(wasmTypeOf(p.Type))
 		}
-		typeSec.WriteByte(0x01) // 1 return value (i64)
-		typeSec.WriteByte(0x7E)
+		typeSec.WriteByte(0x01)
+		typeSec.WriteByte(wasmTypeOf(wf.IR.ReturnType))
+	}
+	if needMemory {
+		// Shared helper signature: (i64, i64) -> i64
+		typeSec.WriteByte(0x60)
+		writeULEB128(&typeSec, 2)
+		typeSec.WriteByte(wasmTypeI64)
+		typeSec.WriteByte(wasmTypeI64)
+		typeSec.WriteByte(0x01)
+		typeSec.WriteByte(wasmTypeI64)
 	}
 
 	// 2. Function Section (id = 3)
 	var fnSec bytes.Buffer
-	writeULEB128(&fnSec, uint64(len(compiled)))
+	writeULEB128(&fnSec, uint64(totalFuncs))
 	for _, wf := range compiled {
 		writeULEB128(&fnSec, uint64(wf.TypeIndex))
 	}
+	if needMemory {
+		writeULEB128(&fnSec, uint64(helperTypeIdx))
+		writeULEB128(&fnSec, uint64(helperTypeIdx))
+	}
 
-	// 3. Export Section (id = 7)
+	// 3. Memory Section (id = 5) & Global Section (id = 6) if strings enabled
+	var memSec, globalSec, dataSec bytes.Buffer
+	if needMemory {
+		// 1 linear memory: min 4 pages (256 KiB), unbounded max
+		writeULEB128(&memSec, 1)
+		memSec.WriteByte(0x00)
+		writeULEB128(&memSec, 4)
+
+		// 1 mutable i64 global: $heap = heapStart
+		writeULEB128(&globalSec, 1)
+		globalSec.WriteByte(wasmTypeI64)
+		globalSec.WriteByte(0x01) // mutable
+		globalSec.WriteByte(0x42) // i64.const
+		writeSLEB128(&globalSec, int64(heapStart))
+		globalSec.WriteByte(0x0B) // end
+
+		if staticData.Len() > 0 {
+			writeULEB128(&dataSec, 1)
+			dataSec.WriteByte(0x00) // active memory 0
+			dataSec.WriteByte(0x41) // i32.const offset
+			writeSLEB128(&dataSec, int64(staticDataBase))
+			dataSec.WriteByte(0x0B) // end
+			writeULEB128(&dataSec, uint64(staticData.Len()))
+			dataSec.Write(staticData.Bytes())
+		}
+	}
+
+	// 4. Export Section (id = 7)
 	var expSec bytes.Buffer
-	writeULEB128(&expSec, uint64(len(compiled)))
+	numExports := len(compiled)
+	if needMemory {
+		numExports++
+	}
+	writeULEB128(&expSec, uint64(numExports))
 	exportedNames := make([]string, 0, len(compiled))
 	for _, wf := range compiled {
 		exportedNames = append(exportedNames, wf.IR.Name)
@@ -84,17 +234,31 @@ func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 		expSec.WriteByte(0x00) // func export
 		writeULEB128(&expSec, uint64(wf.Index))
 	}
+	if needMemory {
+		writeName(&expSec, "memory")
+		expSec.WriteByte(0x02) // memory export
+		writeULEB128(&expSec, 0)
+	}
 
-	// 4. Code Section (id = 10)
+	// 5. Code Section (id = 10)
 	var codeSec bytes.Buffer
-	writeULEB128(&codeSec, uint64(len(compiled)))
+	writeULEB128(&codeSec, uint64(totalFuncs))
 	for _, wf := range compiled {
-		bodyBytes, err := emitFuncBody(wf, funcIndex)
+		bodyBytes, err := emitFuncBody(wf)
 		if err != nil {
 			return nil, nil, fmt.Errorf("wasm codegen %s: %w", wf.IR.Name, err)
 		}
 		writeULEB128(&codeSec, uint64(len(bodyBytes)))
 		codeSec.Write(bodyBytes)
+	}
+	if needMemory {
+		concatBytes := emitStrConcatHelper()
+		writeULEB128(&codeSec, uint64(len(concatBytes)))
+		codeSec.Write(concatBytes)
+
+		eqBytes := emitStrEqHelper()
+		writeULEB128(&codeSec, uint64(len(eqBytes)))
+		codeSec.Write(eqBytes)
 	}
 
 	var out bytes.Buffer
@@ -102,18 +266,49 @@ func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 	out.Write([]byte{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00})
 	writeSection(&out, 1, typeSec.Bytes())
 	writeSection(&out, 3, fnSec.Bytes())
+	if needMemory {
+		writeSection(&out, 5, memSec.Bytes())
+		writeSection(&out, 6, globalSec.Bytes())
+	}
 	writeSection(&out, 7, expSec.Bytes())
 	writeSection(&out, 10, codeSec.Bytes())
+	if needMemory && dataSec.Len() > 0 {
+		writeSection(&out, 11, dataSec.Bytes())
+	}
 
 	return out.Bytes(), exportedNames, nil
 }
 
+func wasmTypeOf(dyType string) byte {
+	if dyType == "Float" {
+		return wasmTypeF64
+	}
+	return wasmTypeI64
+}
+
+func semanticKindOf(dyType string) string {
+	switch dyType {
+	case "Float":
+		return "f64"
+	case "Str":
+		return "str"
+	case "Bool":
+		return "bool"
+	default:
+		return "i64"
+	}
+}
+
+func isWasmType(dyType string) bool {
+	return dyType == "Int" || dyType == "Bool" || dyType == "Float" || dyType == "Str" || dyType == "Duration"
+}
+
 func isWasmEligible(fn ir.IRFunction) bool {
-	if fn.ReturnType != "Int" && fn.ReturnType != "Bool" {
+	if !isWasmType(fn.ReturnType) {
 		return false
 	}
 	for _, p := range fn.Params {
-		if p.Type != "Int" && p.Type != "Bool" {
+		if !isWasmType(p.Type) {
 			return false
 		}
 	}
@@ -132,6 +327,31 @@ func stmtWasmSupported(st ir.IRStmt) bool {
 			return true
 		}
 		return exprWasmSupported(*st.Expr)
+	case "for":
+		if st.Expr == nil {
+			return false
+		}
+		if st.Expr.Kind == "call" && st.Expr.Name == "range" && (len(st.Expr.Args) == 1 || len(st.Expr.Args) == 2) {
+			for _, a := range st.Expr.Args {
+				if !exprWasmSupported(a) {
+					return false
+				}
+			}
+		} else if st.Expr.Kind == "list" {
+			for _, a := range st.Expr.Args {
+				if !exprWasmSupported(a) {
+					return false
+				}
+			}
+		} else {
+			return false
+		}
+		for _, bst := range st.Body {
+			if !stmtWasmSupported(bst) {
+				return false
+			}
+		}
+		return true
 	default:
 		return false
 	}
@@ -140,7 +360,7 @@ func stmtWasmSupported(st ir.IRStmt) bool {
 func exprWasmSupported(e ir.IRExpr) bool {
 	switch e.Kind {
 	case "lit":
-		return e.LitKind == "int" || e.LitKind == "bool" || e.LitKind == "duration"
+		return e.LitKind == "int" || e.LitKind == "float" || e.LitKind == "bool" || e.LitKind == "duration" || e.LitKind == "string"
 	case "var":
 		return true
 	case "unary":
@@ -177,52 +397,248 @@ func exprWasmSupported(e ir.IRExpr) bool {
 	}
 }
 
-func emitFuncBody(wf *wasmFunc, funcIndex map[string]uint32) ([]byte, error) {
+func allCallsAvailable(stmts []ir.IRStmt, eligible map[string]ir.IRFunction) bool {
+	for _, st := range stmts {
+		switch st.Kind {
+		case "for":
+			if st.Expr != nil && st.Expr.Kind == "list" {
+				for _, a := range st.Expr.Args {
+					if !exprCallsAvailable(a, eligible) {
+						return false
+					}
+				}
+			} else if st.Expr != nil && st.Expr.Kind == "call" {
+				for _, a := range st.Expr.Args {
+					if !exprCallsAvailable(a, eligible) {
+						return false
+					}
+				}
+			}
+			if !allCallsAvailable(st.Body, eligible) {
+				return false
+			}
+		default:
+			if st.Expr != nil && !exprCallsAvailable(*st.Expr, eligible) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func exprCallsAvailable(e ir.IRExpr, eligible map[string]ir.IRFunction) bool {
+	switch e.Kind {
+	case "unary":
+		return exprCallsAvailable(e.Args[0], eligible)
+	case "binary":
+		return exprCallsAvailable(e.Args[0], eligible) && exprCallsAvailable(e.Args[1], eligible)
+	case "call":
+		for _, a := range e.Args {
+			if !exprCallsAvailable(a, eligible) {
+				return false
+			}
+		}
+		switch e.Name {
+		case "len", "int", "float", "range":
+			return true
+		default:
+			_, ok := eligible[e.Name]
+			return ok
+		}
+	case "if":
+		if e.Cond != nil && !exprCallsAvailable(*e.Cond, eligible) {
+			return false
+		}
+		return allCallsAvailable(e.Then, eligible) && allCallsAvailable(e.Else, eligible)
+	default:
+		return true
+	}
+}
+
+func scanStrings(stmts []ir.IRStmt, intern func(string)) bool {
+	found := false
+	for _, st := range stmts {
+		if st.Expr != nil && scanExprStrings(*st.Expr, intern) {
+			found = true
+		}
+		if len(st.Body) > 0 && scanStrings(st.Body, intern) {
+			found = true
+		}
+	}
+	return found
+}
+
+func scanExprStrings(e ir.IRExpr, intern func(string)) bool {
+	found := false
+	switch e.Kind {
+	case "lit":
+		if e.LitKind == "string" {
+			intern(fmt.Sprint(e.Value))
+			found = true
+		}
+	case "unary", "binary", "list", "call":
+		for _, a := range e.Args {
+			if scanExprStrings(a, intern) {
+				found = true
+			}
+		}
+	case "if":
+		if e.Cond != nil && scanExprStrings(*e.Cond, intern) {
+			found = true
+		}
+		if scanStrings(e.Then, intern) {
+			found = true
+		}
+		if scanStrings(e.Else, intern) {
+			found = true
+		}
+	}
+	return found
+}
+
+func emitFuncBody(wf *wasmFunc) ([]byte, error) {
 	var code bytes.Buffer
 	paramCount := uint32(len(wf.IR.Params))
 
 	for i, st := range wf.IR.Body {
 		keep := i == len(wf.IR.Body)-1
-		if err := emitStmt(&code, wf, funcIndex, st, keep); err != nil {
+		if err := emitStmt(&code, wf, st, keep); err != nil {
 			return nil, err
 		}
 	}
 	if len(wf.IR.Body) == 0 {
-		code.WriteByte(0x42) // i64.const 0
-		writeSLEB128(&code, 0)
+		if wf.IR.ReturnType == "Float" {
+			emitF64Const(&code, 0)
+		} else {
+			code.WriteByte(0x42)
+			writeSLEB128(&code, 0)
+		}
 	}
 	code.WriteByte(0x0B) // end function
 
-	extraLocals := uint32(len(wf.Locals)) - paramCount
+	type localGroup struct {
+		count uint32
+		typ   byte
+	}
+	var groups []localGroup
+	for _, loc := range wf.Locals[paramCount:] {
+		if len(groups) > 0 && groups[len(groups)-1].typ == loc.Type {
+			groups[len(groups)-1].count++
+		} else {
+			groups = append(groups, localGroup{count: 1, typ: loc.Type})
+		}
+	}
+
 	var full bytes.Buffer
-	if extraLocals == 0 {
-		writeULEB128(&full, 0)
-	} else {
-		writeULEB128(&full, 1) // 1 local declaration group
-		writeULEB128(&full, uint64(extraLocals))
-		full.WriteByte(0x7E) // i64
+	writeULEB128(&full, uint64(len(groups)))
+	for _, g := range groups {
+		writeULEB128(&full, uint64(g.count))
+		full.WriteByte(g.typ)
 	}
 	full.Write(code.Bytes())
 	return full.Bytes(), nil
 }
 
-func emitStmt(code *bytes.Buffer, wf *wasmFunc, funcIndex map[string]uint32, st ir.IRStmt, keepValue bool) error {
+func (wf *wasmFunc) ensureLocal(name string, kind string) uint32 {
+	if slot, ok := wf.LocalSlot[name]; ok {
+		return slot
+	}
+	slot := uint32(len(wf.Locals))
+	typ := wasmTypeI64
+	if kind == "f64" {
+		typ = wasmTypeF64
+	}
+	wf.Locals = append(wf.Locals, wasmLocal{Name: name, Type: typ})
+	wf.LocalSlot[name] = slot
+	wf.LocalKind[name] = kind
+	return slot
+}
+
+func (wf *wasmFunc) allocTemp(typ byte) uint32 {
+	slot := uint32(len(wf.Locals))
+	wf.Locals = append(wf.Locals, wasmLocal{Name: fmt.Sprintf("__tmp_%d", slot), Type: typ})
+	return slot
+}
+
+func inferExprKind(wf *wasmFunc, expr ir.IRExpr) string {
+	switch expr.Kind {
+	case "lit":
+		switch expr.LitKind {
+		case "float":
+			return "f64"
+		case "string":
+			return "str"
+		case "bool":
+			return "bool"
+		default:
+			return "i64"
+		}
+	case "var":
+		if k, ok := wf.LocalKind[expr.Name]; ok && k != "" {
+			return k
+		}
+		return "i64"
+	case "unary":
+		if expr.Name == "!" {
+			return "bool"
+		}
+		return inferExprKind(wf, expr.Args[0])
+	case "binary":
+		switch expr.Name {
+		case "==", "!=", "<", "<=", ">", ">=", "&&", "||", "and", "or":
+			return "bool"
+		case "%":
+			return "i64"
+		default:
+			lk := inferExprKind(wf, expr.Args[0])
+			rk := inferExprKind(wf, expr.Args[1])
+			if expr.Name == "+" && (lk == "str" || rk == "str") {
+				return "str"
+			}
+			if lk == "f64" || rk == "f64" {
+				return "f64"
+			}
+			return "i64"
+		}
+	case "call":
+		switch expr.Name {
+		case "len", "int":
+			return "i64"
+		case "float":
+			return "f64"
+		default:
+			if fn, ok := wf.FnByName[expr.Name]; ok {
+				return semanticKindOf(fn.ReturnType)
+			}
+			return "i64"
+		}
+	case "if":
+		if len(expr.Then) > 0 {
+			last := expr.Then[len(expr.Then)-1]
+			if last.Expr != nil {
+				return inferExprKind(wf, *last.Expr)
+			}
+		}
+		return "i64"
+	default:
+		return "i64"
+	}
+}
+
+func emitStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt, keepValue bool) error {
 	switch st.Kind {
 	case "let", "assign":
+		kind := "i64"
 		if st.Expr != nil {
-			if err := emitExpr(code, wf, funcIndex, *st.Expr); err != nil {
+			kind = inferExprKind(wf, *st.Expr)
+			if err := emitExpr(code, wf, *st.Expr); err != nil {
 				return err
 			}
 		} else {
 			code.WriteByte(0x42)
 			writeSLEB128(code, 0)
 		}
-		slot, ok := wf.LocalSlot[st.Name]
-		if !ok {
-			slot = uint32(len(wf.Locals))
-			wf.Locals = append(wf.Locals, st.Name)
-			wf.LocalSlot[st.Name] = slot
-		}
+		slot := wf.ensureLocal(st.Name, kind)
 		if keepValue {
 			code.WriteByte(0x22) // local.tee
 		} else {
@@ -231,14 +647,28 @@ func emitStmt(code *bytes.Buffer, wf *wasmFunc, funcIndex map[string]uint32, st 
 		writeULEB128(code, uint64(slot))
 		return nil
 
+	case "for":
+		if err := emitForStmt(code, wf, st); err != nil {
+			return err
+		}
+		if keepValue {
+			code.WriteByte(0x42)
+			writeSLEB128(code, 0)
+		}
+		return nil
+
 	case "return":
 		if st.Expr != nil {
-			if err := emitExpr(code, wf, funcIndex, *st.Expr); err != nil {
+			if err := emitExpr(code, wf, *st.Expr); err != nil {
 				return err
 			}
 		} else {
-			code.WriteByte(0x42)
-			writeSLEB128(code, 0)
+			if wf.IR.ReturnType == "Float" {
+				emitF64Const(code, 0)
+			} else {
+				code.WriteByte(0x42)
+				writeSLEB128(code, 0)
+			}
 		}
 		if !keepValue {
 			code.WriteByte(0x0F) // return
@@ -253,21 +683,186 @@ func emitStmt(code *bytes.Buffer, wf *wasmFunc, funcIndex map[string]uint32, st 
 			}
 			return nil
 		}
-		if err := emitExpr(code, wf, funcIndex, *st.Expr); err != nil {
+		if err := emitExpr(code, wf, *st.Expr); err != nil {
 			return err
 		}
 		if !keepValue {
 			code.WriteByte(0x1A) // drop
 		}
 		return nil
+
 	default:
 		return fmt.Errorf("unsupported wasm statement kind %q", st.Kind)
 	}
 }
 
-func emitExpr(code *bytes.Buffer, wf *wasmFunc, funcIndex map[string]uint32, expr ir.IRExpr) error {
+func emitForStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt) error {
+	if st.Expr == nil {
+		return errors.New("for loop missing iterable expression")
+	}
+
+	// Literal list loops can unroll cleanly with indexed iteration variable binding.
+	if st.Expr.Kind == "list" {
+		elemKind := "i64"
+		if len(st.Expr.Args) > 0 {
+			elemKind = inferExprKind(wf, st.Expr.Args[0])
+		}
+		varSlot := wf.ensureLocal(st.Name, elemKind)
+		var idxSlot uint32
+		if st.IndexName != "" {
+			idxSlot = wf.ensureLocal(st.IndexName, "i64")
+		}
+		for i, item := range st.Expr.Args {
+			if err := emitExpr(code, wf, item); err != nil {
+				return err
+			}
+			code.WriteByte(0x21)
+			writeULEB128(code, uint64(varSlot))
+			if st.IndexName != "" {
+				code.WriteByte(0x42)
+				writeSLEB128(code, int64(i))
+				code.WriteByte(0x21)
+				writeULEB128(code, uint64(idxSlot))
+			}
+			for _, bst := range st.Body {
+				if err := emitStmt(code, wf, bst, false); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	if st.Expr.Kind != "call" || st.Expr.Name != "range" {
+		return fmt.Errorf("wasm for loop requires range(...) or literal list, got %q", st.Expr.Kind)
+	}
+
+	curSlot := wf.allocTemp(wasmTypeI64)
+	endSlot := wf.allocTemp(wasmTypeI64)
+	startSlot := wf.allocTemp(wasmTypeI64)
+
+	if len(st.Expr.Args) == 1 {
+		code.WriteByte(0x42)
+		writeSLEB128(code, 0)
+		code.WriteByte(0x22) // local.tee startSlot
+		writeULEB128(code, uint64(startSlot))
+		code.WriteByte(0x21) // local.set curSlot
+		writeULEB128(code, uint64(curSlot))
+		if err := emitExpr(code, wf, st.Expr.Args[0]); err != nil {
+			return err
+		}
+		code.WriteByte(0x21) // local.set endSlot
+		writeULEB128(code, uint64(endSlot))
+	} else {
+		if err := emitExpr(code, wf, st.Expr.Args[0]); err != nil {
+			return err
+		}
+		code.WriteByte(0x22) // local.tee startSlot
+		writeULEB128(code, uint64(startSlot))
+		code.WriteByte(0x21) // local.set curSlot
+		writeULEB128(code, uint64(curSlot))
+		if err := emitExpr(code, wf, st.Expr.Args[1]); err != nil {
+			return err
+		}
+		code.WriteByte(0x21) // local.set endSlot
+		writeULEB128(code, uint64(endSlot))
+	}
+
+	varSlot := wf.ensureLocal(st.Name, "i64")
+	var idxSlot uint32
+	if st.IndexName != "" {
+		idxSlot = wf.ensureLocal(st.IndexName, "i64")
+	}
+
+	code.WriteByte(0x02) // block (void)
+	code.WriteByte(0x40)
+	code.WriteByte(0x03) // loop (void)
+	code.WriteByte(0x40)
+
+	// Exit loop when cur >= end
+	code.WriteByte(0x20)
+	writeULEB128(code, uint64(curSlot))
+	code.WriteByte(0x20)
+	writeULEB128(code, uint64(endSlot))
+	code.WriteByte(0x59) // i64.ge_s
+	code.WriteByte(0x0D) // br_if 1 (break block)
+	writeULEB128(code, 1)
+
+	// Bind iteration value and optional index
+	code.WriteByte(0x20)
+	writeULEB128(code, uint64(curSlot))
+	code.WriteByte(0x21)
+	writeULEB128(code, uint64(varSlot))
+
+	if st.IndexName != "" {
+		code.WriteByte(0x20)
+		writeULEB128(code, uint64(curSlot))
+		code.WriteByte(0x20)
+		writeULEB128(code, uint64(startSlot))
+		code.WriteByte(0x7D) // i64.sub
+		code.WriteByte(0x21)
+		writeULEB128(code, uint64(idxSlot))
+	}
+
+	for _, bst := range st.Body {
+		if err := emitStmt(code, wf, bst, false); err != nil {
+			return err
+		}
+	}
+
+	// Increment cur += 1 and continue loop
+	code.WriteByte(0x20)
+	writeULEB128(code, uint64(curSlot))
+	code.WriteByte(0x42)
+	writeSLEB128(code, 1)
+	code.WriteByte(0x7C) // i64.add
+	code.WriteByte(0x21)
+	writeULEB128(code, uint64(curSlot))
+	code.WriteByte(0x0C) // br 0
+	writeULEB128(code, 0)
+
+	code.WriteByte(0x0B) // end loop
+	code.WriteByte(0x0B) // end block
+	return nil
+}
+
+func emitExprAsF64(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
+	if err := emitExpr(code, wf, expr); err != nil {
+		return err
+	}
+	if inferExprKind(wf, expr) != "f64" {
+		code.WriteByte(0xB9) // f64.convert_i64_s
+	}
+	return nil
+}
+
+func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 	switch expr.Kind {
 	case "lit":
+		if expr.LitKind == "float" {
+			var fv float64
+			switch v := expr.Value.(type) {
+			case float64:
+				fv = v
+			case int64:
+				fv = float64(v)
+			case int:
+				fv = float64(v)
+			}
+			emitF64Const(code, fv)
+			return nil
+		}
+		if expr.LitKind == "string" {
+			s := fmt.Sprint(expr.Value)
+			info, ok := wf.StringInterns[s]
+			if !ok {
+				return fmt.Errorf("uninterned string literal %q", s)
+			}
+			packed := int64((uint64(info.Offset) << 32) | uint64(info.Length))
+			code.WriteByte(0x42) // i64.const
+			writeSLEB128(code, packed)
+			return nil
+		}
 		var iv int64
 		switch expr.LitKind {
 		case "int", "duration":
@@ -296,7 +891,8 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, funcIndex map[string]uint32, exp
 		return nil
 
 	case "unary":
-		if err := emitExpr(code, wf, funcIndex, expr.Args[0]); err != nil {
+		argKind := inferExprKind(wf, expr.Args[0])
+		if err := emitExpr(code, wf, expr.Args[0]); err != nil {
 			return err
 		}
 		switch expr.Name {
@@ -304,23 +900,99 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, funcIndex map[string]uint32, exp
 			code.WriteByte(0x50) // i64.eqz
 			code.WriteByte(0xAC) // i64.extend_i32_s
 		case "-":
-			// 0 - val
-			tmpSlot := allocTempLocal(wf)
-			code.WriteByte(0x21)
-			writeULEB128(code, uint64(tmpSlot))
-			code.WriteByte(0x42)
-			writeSLEB128(code, 0)
-			code.WriteByte(0x20)
-			writeULEB128(code, uint64(tmpSlot))
-			code.WriteByte(0x7D) // i64.sub
+			if argKind == "f64" {
+				code.WriteByte(0x9A) // f64.neg
+			} else {
+				tmpSlot := wf.allocTemp(wasmTypeI64)
+				code.WriteByte(0x21)
+				writeULEB128(code, uint64(tmpSlot))
+				code.WriteByte(0x42)
+				writeSLEB128(code, 0)
+				code.WriteByte(0x20)
+				writeULEB128(code, uint64(tmpSlot))
+				code.WriteByte(0x7D) // i64.sub
+			}
 		}
 		return nil
 
 	case "binary":
-		if err := emitExpr(code, wf, funcIndex, expr.Args[0]); err != nil {
+		lk := inferExprKind(wf, expr.Args[0])
+		rk := inferExprKind(wf, expr.Args[1])
+
+		// String concatenation and comparison
+		if lk == "str" || rk == "str" {
+			if err := emitExpr(code, wf, expr.Args[0]); err != nil {
+				return err
+			}
+			if err := emitExpr(code, wf, expr.Args[1]); err != nil {
+				return err
+			}
+			switch expr.Name {
+			case "+":
+				code.WriteByte(0x10)
+				writeULEB128(code, uint64(wf.StrConcatIdx))
+				return nil
+			case "==":
+				code.WriteByte(0x10)
+				writeULEB128(code, uint64(wf.StrEqIdx))
+				return nil
+			case "!=":
+				code.WriteByte(0x10)
+				writeULEB128(code, uint64(wf.StrEqIdx))
+				code.WriteByte(0x50) // i64.eqz
+				code.WriteByte(0xAC) // i64.extend_i32_s
+				return nil
+			default:
+				return fmt.Errorf("unsupported wasm string binary operator %q", expr.Name)
+			}
+		}
+
+		// Floating point arithmetic and comparisons
+		if lk == "f64" || rk == "f64" {
+			if err := emitExprAsF64(code, wf, expr.Args[0]); err != nil {
+				return err
+			}
+			if err := emitExprAsF64(code, wf, expr.Args[1]); err != nil {
+				return err
+			}
+			switch expr.Name {
+			case "+":
+				code.WriteByte(0xA0) // f64.add
+			case "-":
+				code.WriteByte(0xA1) // f64.sub
+			case "*":
+				code.WriteByte(0xA2) // f64.mul
+			case "/":
+				code.WriteByte(0xA3) // f64.div
+			case "==":
+				code.WriteByte(0x61) // f64.eq
+				code.WriteByte(0xAC) // i64.extend_i32_s
+			case "!=":
+				code.WriteByte(0x62) // f64.ne
+				code.WriteByte(0xAC)
+			case "<":
+				code.WriteByte(0x63) // f64.lt
+				code.WriteByte(0xAC)
+			case ">":
+				code.WriteByte(0x64) // f64.gt
+				code.WriteByte(0xAC)
+			case "<=":
+				code.WriteByte(0x65) // f64.le
+				code.WriteByte(0xAC)
+			case ">=":
+				code.WriteByte(0x66) // f64.ge
+				code.WriteByte(0xAC)
+			default:
+				return fmt.Errorf("unsupported wasm f64 operator %q", expr.Name)
+			}
+			return nil
+		}
+
+		// Integer / Bool operations
+		if err := emitExpr(code, wf, expr.Args[0]); err != nil {
 			return err
 		}
-		if err := emitExpr(code, wf, funcIndex, expr.Args[1]); err != nil {
+		if err := emitExpr(code, wf, expr.Args[1]); err != nil {
 			return err
 		}
 		switch expr.Name {
@@ -362,12 +1034,42 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, funcIndex map[string]uint32, exp
 		return nil
 
 	case "call":
-		targetIdx, ok := funcIndex[expr.Name]
+		switch expr.Name {
+		case "len":
+			if len(expr.Args) != 1 || inferExprKind(wf, expr.Args[0]) != "str" {
+				return fmt.Errorf("wasm len(...) currently supports Str arguments")
+			}
+			if err := emitExpr(code, wf, expr.Args[0]); err != nil {
+				return err
+			}
+			code.WriteByte(0x42) // i64.const 0xFFFFFFFF
+			writeSLEB128(code, int64(0xFFFFFFFF))
+			code.WriteByte(0x83) // i64.and
+			return nil
+		case "float":
+			if len(expr.Args) != 1 {
+				return fmt.Errorf("float(...) expects 1 argument")
+			}
+			return emitExprAsF64(code, wf, expr.Args[0])
+		case "int":
+			if len(expr.Args) != 1 {
+				return fmt.Errorf("int(...) expects 1 argument")
+			}
+			if err := emitExpr(code, wf, expr.Args[0]); err != nil {
+				return err
+			}
+			if inferExprKind(wf, expr.Args[0]) == "f64" {
+				code.WriteByte(0xB0) // i64.trunc_f64_s
+			}
+			return nil
+		}
+
+		targetIdx, ok := wf.FuncIndex[expr.Name]
 		if !ok {
 			return fmt.Errorf("wasm cannot call unsupported function %q", expr.Name)
 		}
 		for _, a := range expr.Args {
-			if err := emitExpr(code, wf, funcIndex, a); err != nil {
+			if err := emitExpr(code, wf, a); err != nil {
 				return err
 			}
 		}
@@ -376,29 +1078,36 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, funcIndex map[string]uint32, exp
 		return nil
 
 	case "if":
-		if err := emitExpr(code, wf, funcIndex, *expr.Cond); err != nil {
+		if err := emitExpr(code, wf, *expr.Cond); err != nil {
 			return err
 		}
-		code.WriteByte(0x51) // compare cond != 0 by emitting i64.const 0; i64.ne -> no wait: let's emit i64.const 0; i64.ne before 0x04!
-		// Rewind that 0x51 byte and emit (cond != 0) cleanly!
-		code.Truncate(code.Len() - 1)
 		code.WriteByte(0x42) // i64.const 0
 		writeSLEB128(code, 0)
 		code.WriteByte(0x52) // i64.ne -> i32 condition
+
+		resKind := inferExprKind(wf, expr)
+		resType := wasmTypeI64
+		if resKind == "f64" {
+			resType = wasmTypeF64
+		}
 		code.WriteByte(0x04) // if
-		code.WriteByte(0x7E) // result i64
+		code.WriteByte(resType)
 		for i, st := range expr.Then {
-			if err := emitStmt(code, wf, funcIndex, st, i == len(expr.Then)-1); err != nil {
+			if err := emitStmt(code, wf, st, i == len(expr.Then)-1); err != nil {
 				return err
 			}
 		}
 		code.WriteByte(0x05) // else
 		if len(expr.Else) == 0 {
-			code.WriteByte(0x42)
-			writeSLEB128(code, 0)
+			if resType == wasmTypeF64 {
+				emitF64Const(code, 0)
+			} else {
+				code.WriteByte(0x42)
+				writeSLEB128(code, 0)
+			}
 		} else {
 			for i, st := range expr.Else {
-				if err := emitStmt(code, wf, funcIndex, st, i == len(expr.Else)-1); err != nil {
+				if err := emitStmt(code, wf, st, i == len(expr.Else)-1); err != nil {
 					return err
 				}
 			}
@@ -411,10 +1120,346 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, funcIndex map[string]uint32, exp
 	}
 }
 
-func allocTempLocal(wf *wasmFunc) uint32 {
-	slot := uint32(len(wf.Locals))
-	wf.Locals = append(wf.Locals, fmt.Sprintf("__tmp_%d", slot))
-	return slot
+func emitF64Const(out *bytes.Buffer, v float64) {
+	out.WriteByte(0x44)
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], math.Float64bits(v))
+	out.Write(buf[:])
+}
+
+// emitStrConcatHelper emits __str_concat(a: i64, b: i64) -> i64
+// Fat pointer format: (ptr << 32) | len
+// Locals: 0=a, 1=b, 2=aptr, 3=alen, 4=bptr, 5=blen, 6=dst, 7=i, 8=newHeap
+func emitStrConcatHelper() []byte {
+	var code bytes.Buffer
+
+	// aptr = a >> 32
+	code.WriteByte(0x20)
+	writeULEB128(&code, 0)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 32)
+	code.WriteByte(0x88) // i64.shr_u
+	code.WriteByte(0x21)
+	writeULEB128(&code, 2)
+
+	// alen = a & 0xFFFFFFFF
+	code.WriteByte(0x20)
+	writeULEB128(&code, 0)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, int64(0xFFFFFFFF))
+	code.WriteByte(0x83) // i64.and
+	code.WriteByte(0x21)
+	writeULEB128(&code, 3)
+
+	// bptr = b >> 32
+	code.WriteByte(0x20)
+	writeULEB128(&code, 1)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 32)
+	code.WriteByte(0x88) // i64.shr_u
+	code.WriteByte(0x21)
+	writeULEB128(&code, 4)
+
+	// blen = b & 0xFFFFFFFF
+	code.WriteByte(0x20)
+	writeULEB128(&code, 1)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, int64(0xFFFFFFFF))
+	code.WriteByte(0x83) // i64.and
+	code.WriteByte(0x21)
+	writeULEB128(&code, 5)
+
+	// dst = global.get $heap (0)
+	code.WriteByte(0x23)
+	writeULEB128(&code, 0)
+	code.WriteByte(0x21)
+	writeULEB128(&code, 6)
+
+	// newHeap = (dst + alen + blen + 7) & -8
+	code.WriteByte(0x20)
+	writeULEB128(&code, 6)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 3)
+	code.WriteByte(0x7C)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 5)
+	code.WriteByte(0x7C)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 7)
+	code.WriteByte(0x7C)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, -8)
+	code.WriteByte(0x83)
+	code.WriteByte(0x22) // local.tee 8 (newHeap)
+	writeULEB128(&code, 8)
+	code.WriteByte(0x24) // global.set 0
+	writeULEB128(&code, 0)
+
+	// Grow memory if newHeap > (memory.size << 16)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 8)
+	code.WriteByte(0x3F) // memory.size
+	code.WriteByte(0x00)
+	code.WriteByte(0xAD) // i64.extend_i32_u
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 16)
+	code.WriteByte(0x86) // i64.shl
+	code.WriteByte(0x55) // i64.gt_s
+	code.WriteByte(0x04) // if void
+	code.WriteByte(0x40)
+	code.WriteByte(0x41) // i32.const 4 (grow by 4 pages)
+	writeSLEB128(&code, 4)
+	code.WriteByte(0x40) // memory.grow
+	code.WriteByte(0x00)
+	code.WriteByte(0x1A) // drop
+	code.WriteByte(0x0B) // end if
+
+	// Copy loop 1: a bytes -> dst
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 0)
+	code.WriteByte(0x21)
+	writeULEB128(&code, 7)
+	code.WriteByte(0x02) // block
+	code.WriteByte(0x40)
+	code.WriteByte(0x03) // loop
+	code.WriteByte(0x40)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 7)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 3)
+	code.WriteByte(0x59) // i64.ge_s
+	code.WriteByte(0x0D) // br_if 1
+	writeULEB128(&code, 1)
+	// dst + i -> addr i32
+	code.WriteByte(0x20)
+	writeULEB128(&code, 6)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 7)
+	code.WriteByte(0x7C)
+	code.WriteByte(0xA7) // i32.wrap_i64
+	// load8_u(aptr + i)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 2)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 7)
+	code.WriteByte(0x7C)
+	code.WriteByte(0xA7) // i32.wrap_i64
+	code.WriteByte(0x2D) // i32.load8_u
+	code.WriteByte(0x00)
+	code.WriteByte(0x00)
+	code.WriteByte(0x3A) // i32.store8
+	code.WriteByte(0x00)
+	code.WriteByte(0x00)
+	// i++
+	code.WriteByte(0x20)
+	writeULEB128(&code, 7)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 1)
+	code.WriteByte(0x7C)
+	code.WriteByte(0x21)
+	writeULEB128(&code, 7)
+	code.WriteByte(0x0C) // br 0
+	writeULEB128(&code, 0)
+	code.WriteByte(0x0B) // end loop
+	code.WriteByte(0x0B) // end block
+
+	// Copy loop 2: b bytes -> dst + alen
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 0)
+	code.WriteByte(0x21)
+	writeULEB128(&code, 7)
+	code.WriteByte(0x02) // block
+	code.WriteByte(0x40)
+	code.WriteByte(0x03) // loop
+	code.WriteByte(0x40)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 7)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 5)
+	code.WriteByte(0x59) // i64.ge_s
+	code.WriteByte(0x0D) // br_if 1
+	writeULEB128(&code, 1)
+	// dst + alen + i -> addr i32
+	code.WriteByte(0x20)
+	writeULEB128(&code, 6)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 3)
+	code.WriteByte(0x7C)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 7)
+	code.WriteByte(0x7C)
+	code.WriteByte(0xA7)
+	// load8_u(bptr + i)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 4)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 7)
+	code.WriteByte(0x7C)
+	code.WriteByte(0xA7)
+	code.WriteByte(0x2D)
+	code.WriteByte(0x00)
+	code.WriteByte(0x00)
+	code.WriteByte(0x3A)
+	code.WriteByte(0x00)
+	code.WriteByte(0x00)
+	// i++
+	code.WriteByte(0x20)
+	writeULEB128(&code, 7)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 1)
+	code.WriteByte(0x7C)
+	code.WriteByte(0x21)
+	writeULEB128(&code, 7)
+	code.WriteByte(0x0C)
+	writeULEB128(&code, 0)
+	code.WriteByte(0x0B)
+	code.WriteByte(0x0B)
+
+	// Return (dst << 32) | (alen + blen)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 6)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 32)
+	code.WriteByte(0x86) // i64.shl
+	code.WriteByte(0x20)
+	writeULEB128(&code, 3)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 5)
+	code.WriteByte(0x7C)
+	code.WriteByte(0x84) // i64.or
+	code.WriteByte(0x0B) // end
+
+	var full bytes.Buffer
+	writeULEB128(&full, 1)
+	writeULEB128(&full, 7) // 7 extra i64 locals (slots 2..8)
+	full.WriteByte(wasmTypeI64)
+	full.Write(code.Bytes())
+	return full.Bytes()
+}
+
+// emitStrEqHelper emits __str_eq(a: i64, b: i64) -> i64
+// Locals: 0=a, 1=b, 2=aptr, 3=bptr, 4=len, 5=i
+func emitStrEqHelper() []byte {
+	var code bytes.Buffer
+
+	// Fast identical fat pointer check
+	code.WriteByte(0x20)
+	writeULEB128(&code, 0)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 1)
+	code.WriteByte(0x51) // i64.eq
+	code.WriteByte(0x04) // if void
+	code.WriteByte(0x40)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 1)
+	code.WriteByte(0x0F) // return
+	code.WriteByte(0x0B) // end
+
+	// alen != blen -> 0
+	code.WriteByte(0x20)
+	writeULEB128(&code, 0)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, int64(0xFFFFFFFF))
+	code.WriteByte(0x83)
+	code.WriteByte(0x22) // tee 4 (len)
+	writeULEB128(&code, 4)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 1)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, int64(0xFFFFFFFF))
+	code.WriteByte(0x83)
+	code.WriteByte(0x52) // i64.ne
+	code.WriteByte(0x04) // if void
+	code.WriteByte(0x40)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 0)
+	code.WriteByte(0x0F) // return
+	code.WriteByte(0x0B)
+
+	// aptr = a >> 32, bptr = b >> 32, i = 0
+	code.WriteByte(0x20)
+	writeULEB128(&code, 0)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 32)
+	code.WriteByte(0x88)
+	code.WriteByte(0x21)
+	writeULEB128(&code, 2)
+
+	code.WriteByte(0x20)
+	writeULEB128(&code, 1)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 32)
+	code.WriteByte(0x88)
+	code.WriteByte(0x21)
+	writeULEB128(&code, 3)
+
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 0)
+	code.WriteByte(0x21)
+	writeULEB128(&code, 5)
+
+	code.WriteByte(0x02) // block
+	code.WriteByte(0x40)
+	code.WriteByte(0x03) // loop
+	code.WriteByte(0x40)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 5)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 4)
+	code.WriteByte(0x59) // i64.ge_s
+	code.WriteByte(0x0D) // br_if 1
+	writeULEB128(&code, 1)
+
+	code.WriteByte(0x20)
+	writeULEB128(&code, 2)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 5)
+	code.WriteByte(0x7C)
+	code.WriteByte(0xA7)
+	code.WriteByte(0x2D)
+	code.WriteByte(0x00)
+	code.WriteByte(0x00)
+
+	code.WriteByte(0x20)
+	writeULEB128(&code, 3)
+	code.WriteByte(0x20)
+	writeULEB128(&code, 5)
+	code.WriteByte(0x7C)
+	code.WriteByte(0xA7)
+	code.WriteByte(0x2D)
+	code.WriteByte(0x00)
+	code.WriteByte(0x00)
+
+	code.WriteByte(0x47) // i32.ne
+	code.WriteByte(0x04) // if void
+	code.WriteByte(0x40)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 0)
+	code.WriteByte(0x0F) // return
+	code.WriteByte(0x0B)
+
+	code.WriteByte(0x20)
+	writeULEB128(&code, 5)
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 1)
+	code.WriteByte(0x7C)
+	code.WriteByte(0x21)
+	writeULEB128(&code, 5)
+	code.WriteByte(0x0C) // br 0
+	writeULEB128(&code, 0)
+	code.WriteByte(0x0B)
+	code.WriteByte(0x0B)
+
+	code.WriteByte(0x42)
+	writeSLEB128(&code, 1)
+	code.WriteByte(0x0B)
+
+	var full bytes.Buffer
+	writeULEB128(&full, 1)
+	writeULEB128(&full, 4) // 4 extra i64 locals (slots 2..5)
+	full.WriteByte(wasmTypeI64)
+	full.Write(code.Bytes())
+	return full.Bytes()
 }
 
 func writeSection(out *bytes.Buffer, id byte, payload []byte) {

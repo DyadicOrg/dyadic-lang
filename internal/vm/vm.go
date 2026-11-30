@@ -693,16 +693,16 @@ func runChunk(bm *BytecodeModule, chunkName string, args []any, captured map[str
 			push(lj != rj)
 		case OpLt:
 			r, l := pop(), pop()
-			push(asFloat64(l) < asFloat64(r))
+			push(compareValues(l, r) < 0)
 		case OpLte:
 			r, l := pop(), pop()
-			push(asFloat64(l) <= asFloat64(r))
+			push(compareValues(l, r) <= 0)
 		case OpGt:
 			r, l := pop(), pop()
-			push(asFloat64(l) > asFloat64(r))
+			push(compareValues(l, r) > 0)
 		case OpGte:
 			r, l := pop(), pop()
-			push(asFloat64(l) >= asFloat64(r))
+			push(compareValues(l, r) >= 0)
 		case OpJump:
 			ip = ins.ArgA
 		case OpJumpIfFalse:
@@ -885,19 +885,27 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 		sum := sha256.Sum256([]byte(asString(args[0])))
 		return hex.EncodeToString(sum[:]), nil
 	case "range":
-		if len(args) < 2 {
+		if len(args) == 0 {
 			return []any{}, nil
 		}
-		lo, _ := asInt64(args[0])
-		hi, _ := asInt64(args[1])
+		var lo, hi int64
+		if len(args) == 1 {
+			hi, _ = asInt64(args[0])
+		} else {
+			lo, _ = asInt64(args[0])
+			hi, _ = asInt64(args[1])
+		}
 		var out []any
 		for i := lo; i < hi; i++ {
 			out = append(out, i)
 		}
 		return out, nil
 	case "map":
-		cl := args[1].(ClosureVal)
-		items := args[0].([]any)
+		cl, ok := args[1].(ClosureVal)
+		if !ok {
+			return nil, errors.New("map expects closure")
+		}
+		items, _ := args[0].([]any)
 		out := make([]any, len(items))
 		for i, x := range items {
 			v, err := runChunk(bm, cl.ChunkName, []any{x}, cl.Captured, steps, maxSteps)
@@ -908,8 +916,11 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 		}
 		return out, nil
 	case "filter":
-		cl := args[1].(ClosureVal)
-		items := args[0].([]any)
+		cl, ok := args[1].(ClosureVal)
+		if !ok {
+			return nil, errors.New("filter expects closure")
+		}
+		items, _ := args[0].([]any)
 		var out []any
 		for _, x := range items {
 			v, err := runChunk(bm, cl.ChunkName, []any{x}, cl.Captured, steps, maxSteps)
@@ -922,9 +933,13 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 		}
 		return out, nil
 	case "fold":
-		cl := args[2].(ClosureVal)
+		cl, ok := args[2].(ClosureVal)
+		if !ok {
+			return nil, errors.New("fold expects closure")
+		}
 		acc := args[1]
-		for _, x := range args[0].([]any) {
+		items, _ := args[0].([]any)
+		for _, x := range items {
 			var err error
 			acc, err = runChunk(bm, cl.ChunkName, []any{acc, x}, cl.Captured, steps, maxSteps)
 			if err != nil {
@@ -951,7 +966,44 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 		}
 		return strings.Join(parts, sep), nil
 	}
+	if _, ok := bm.Chunks[name]; !ok {
+		if dot := strings.LastIndexByte(name, '.'); dot > 0 {
+			shortName := name[dot+1:]
+			if _, ok2 := bm.Chunks[shortName]; ok2 {
+				name = shortName
+			}
+		}
+	}
 	return runChunk(bm, name, args, nil, steps, maxSteps)
+}
+
+func compareValues(l, r any) int {
+	if ls, lok := l.(string); lok {
+		if rs, rok := r.(string); rok {
+			return strings.Compare(ls, rs)
+		}
+	}
+	if li, lok := asInt64(l); lok {
+		if ri, rok := asInt64(r); rok {
+			switch {
+			case li < ri:
+				return -1
+			case li > ri:
+				return 1
+			default:
+				return 0
+			}
+		}
+	}
+	lf, rf := asFloat64(l), asFloat64(r)
+	switch {
+	case lf < rf:
+		return -1
+	case lf > rf:
+		return 1
+	default:
+		return 0
+	}
 }
 
 // Disassemble renders a readable instruction listing for every compiled chunk.
