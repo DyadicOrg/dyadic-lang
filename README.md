@@ -88,17 +88,17 @@ dyadic matrix-check examples/hello
 ## CLI Commands
 
 - `dyadic check <path>`: Parse and run static type, purity, module visibility, capability, speculation, and taint checks (`--locked`, `--json`)
-- `dyadic build <path>`: Compile workspace or source to `--target ir` (`.dyc`), `--target vm` (`.dybc`), or `--target wasm` (`.wasm`)
-- `dyadic run <path-or-artifact>`: Execute a workflow, pure function, `.dyc` IR, or `.dybc` bytecode with sandbox, budget, leases, memory, durable idempotency ledger (`--ledger`, `--idempotency-key`), `--vm`, `--shell`, fallback routing, and Black Box bundle / trace export
+- `dyadic build <path>`: Compile workspace or source to `--target ir` (`.dyc`), `--target vm` (`.dybc`), or `--target wasm` (`.wasm`), optionally passing `--opt` for canonical IR optimization
+- `dyadic run <path-or-artifact>`: Execute a workflow, pure function, `.dyc` IR, or `.dybc` bytecode with sandbox, budget, leases, memory, durable idempotency ledger (`--ledger`, `--idempotency-key`), `--opt`, `--vm`, `--shell`, fallback routing, and Black Box bundle / trace export
 - `dyadic test <path>`: Discover and execute all `test "..." { ... }` blocks across stdlib, workspaces, and workflows
-- `dyadic disasm <path-or-.dyc>`: Print stack bytecode instructions (`dyadic.bc/1`) for compiled pure functions and closures
-- `dyadic inspect <path-or-artifact>`: Print IR/bytecode metadata, capabilities, DAG nodes, dependencies, content hashes, and optional `--schema` validation
+- `dyadic disasm <path-or-.dyc>`: Print stack bytecode instructions (`dyadic.bc/1`) for compiled pure functions and closures (supports `--opt`)
+- `dyadic inspect <path-or-artifact>`: Print IR/bytecode metadata, capabilities, DAG nodes, dependencies, content hashes, `--opt` IR output, and optional `--schema` validation
 - `dyadic verify <file.json>`: Cryptographically verify a Black Box bundle or validate `--schema` `dyadic.ir/1` / `dyadic.evidence/1` files
 - `dyadic replay --prev <a.dyc> --trace <trace.json> --next <b.dyc>`: Classify nodes (`preserved`, `recheck`, `redo`, `blocked_effect`) and safely replay
 - `dyadic export-pog <path-or-.dyc>`: Export DAG to `/v1/pog` plan JSON (or POST live with `--submit <url> --token <bearer>`)
 - `dyadic matrix-check <path-or-.dyc>`: Report compatibility with pure deterministic Matrix (`.dm`)
 - `dyadic matrix-export <path-or-.dyc>`: Export pure Matrix-compatible functions as `.dm` source (`-o` or stdout)
-- `dyadic lsp`: Run workspace-aware stdio JSON-RPC Language Server (`publishDiagnostics`, `documentSymbol`, `definition`, `completion`, `hover`)
+- `dyadic lsp`: Run workspace-aware stdio JSON-RPC Language Server (`publishDiagnostics`, `documentSymbol`, `definition`, `completion`, `hover`, including dotted `mod.fn` lookup)
 - `dyadic repl`: Interactive session with `:type`, `:ir`, `:bc`, `:reset`, and `std.*` imports
 - `dyadic fmt <path>`: Comment-preserving canonical formatter (`--check`)
 - `dyadic init <dir>`: Scaffold `dyadic.toml`, `dyadic.lock`, and `src/main.dy`
@@ -107,18 +107,18 @@ dyadic matrix-check examples/hello
 
 - `cmd/dyadic/`: CLI binary entrypoint and integration tests
 - `internal/project/`: Extension taxonomy, `dyadic.toml` / `dyadic.lock`, deterministic discovery
-- `internal/lexer/`, `internal/ast/`, `internal/parser/`: Comment-preserving scanner, typed AST, recursive-descent parser
-- `internal/types/`: Static type, purity, module/visibility, exhaustive `match`, capability attenuation, speculation, and taint checker
-- `internal/ir/`: `dyadic.ir/1` DAG compiler, topological sort, content hashes, `.dyc` codec
+- `internal/lexer/`, `internal/ast/`, `internal/parser/`: Comment-preserving scanner, typed AST, recursive-descent parser (including string interpolation, ranges, `in`, struct field assignment, and `when` guards)
+- `internal/types/`: Static type, purity, module/visibility, exhaustive `match` (with guards), capability attenuation, speculation, and taint checker (including `Tainted<Str>` interpolation flow)
+- `internal/ir/`: `dyadic.ir/1` DAG compiler, `OptimizeModule` IR optimizer (`--opt`), topological sort, content hashes, `.dyc` codec
 - `internal/vm/`: `dyadic.bc/1` bytecode compiler, step-bounded stack VM, and disassembler
-- `internal/wasm/`: Direct binary WebAssembly 1.0 (`.wasm`) compiler backend (`Int`, `Float`, bounded loops, linear memory `Str`)
+- `internal/wasm/`: Direct binary WebAssembly 1.0 (`.wasm`) compiler backend (`Int`, `Float`, bounded loops, linear memory `Str`, structs, lists, enums, `match`, `?`, short-circuit boolean logic)
 - `internal/blackbox/`: RFC 8785 canonical JSON, salted commitments, Ed25519 checkpoint signer and verifier
 - `internal/runtime/`: Concurrent wave scheduler, Ratchet single-use leases, budget tracker, scoped memory, durable idempotency ledger, atomic `workspace.patch`, fallback/free-only routing, sandboxed host adapters, and `test` runner
 - `internal/replay/`: Selective replay planner and guarded re-executor
 - `internal/interop/`: `/v1/pog` plan exporter/HTTP submitter and pure Matrix compatibility analyzer
 - `internal/format/`: Canonical comment-preserving source formatter
 - `internal/lsp/`: Workspace-aware Language Server Protocol server over stdio
-- `std/`: Standard library embedded via `std.BuiltinModules` ([core.dyt](std/core.dyt), [text.dy](std/text.dy), [collections.dy](std/collections.dy), [verify.dy](std/verify.dy), [math.dy](std/math.dy), [selfhost.dy](std/selfhost.dy), [compiler.dy](std/compiler.dy))
+- `std/`: Standard library embedded via `std.BuiltinModules` ([core.dyt](std/core.dyt), [text.dy](std/text.dy), [collections.dy](std/collections.dy), [verify.dy](std/verify.dy), [math.dy](std/math.dy), [selfhost.dy](std/selfhost.dy), executable IR compiler [compiler.dy](std/compiler.dy))
 - `schemas/`: JSON Schemas for `dyadic.ir/1` and `dyadic.evidence/1`
 - `editor/syntaxes/`: TextMate grammar for `.dy`, `.dyt`, `.dyw`, `.dyp`, `.dys`
 - `docs/`: Architecture, language specification, IR specification, ecosystem audit, and ADRs

@@ -324,6 +324,7 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	outPath := fs.String("o", "", "output artifact path")
 	targetFmt := fs.String("target", "", "build target: ir (.dyc), vm (.dybc), or wasm (.wasm)")
 	writeLock := fs.Bool("lock", false, "write updated dyadic.lock")
+	optIR := fs.Bool("opt", false, "run canonical dyadic.ir/1 optimization pass before emission")
 	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
@@ -335,6 +336,13 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		writeDiagnosticsError(stderr, ws, err)
 		return 1
+	}
+	if *optIR {
+		mod, err = ir.OptimizeModule(mod)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
 	}
 
 	resolvedFmt := *targetFmt
@@ -461,6 +469,7 @@ func cmdTest(args []string, stdout, stderr io.Writer) int {
 func cmdDisasm(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("disasm", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	optIR := fs.Bool("opt", false, "run canonical dyadic.ir/1 optimization pass before bytecode emission")
 	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
@@ -472,6 +481,13 @@ func cmdDisasm(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
 		return 1
+	}
+	if *optIR {
+		mod, err = ir.OptimizeModule(mod)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
 	}
 	bm, err := vm.Compile(mod)
 	if err != nil {
@@ -496,6 +512,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	allowNet := fs.Bool("net", false, "allow live outbound HTTP on allowlisted capability hosts")
 	allowShell := fs.Bool("shell", false, "allow sandboxed shell.exec on allowlisted capability commands")
 	useVM := fs.Bool("vm", false, "execute pure entrypoint on dyadic.bc/1 VM instead of tree-walker")
+	optIR := fs.Bool("opt", false, "run canonical dyadic.ir/1 optimization pass before execution")
 	jsonOut := fs.Bool("json", false, "emit structured JSON result instead of summary text")
 	var params paramFlags
 	fs.Var(&params, "param", "parameter assignment key=value (repeatable)")
@@ -521,6 +538,13 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
 		return 1
+	}
+	if *optIR {
+		mod, err = ir.OptimizeModule(mod)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
 	}
 
 	if *useVM {
@@ -645,6 +669,7 @@ func cmdInspect(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output raw IR/bytecode JSON")
 	schemaCheck := fs.Bool("schema", false, "validate artifact against canonical schema")
+	optIR := fs.Bool("opt", false, "run canonical dyadic.ir/1 optimization pass before inspection")
 	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
@@ -679,6 +704,13 @@ func cmdInspect(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
 		return 1
+	}
+	if *optIR {
+		mod, err = ir.OptimizeModule(mod)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
 	}
 	if *schemaCheck {
 		if err := interop.ValidateIRSchema(mod); err != nil {

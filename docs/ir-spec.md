@@ -12,8 +12,19 @@
 - `capabilities`: normalized capability specs (`name`, `effect`, `risk`, `hosts`, `paths`, `commands`)
 - `roles`: semantic model roles with primary model and ordered fallbacks
 - `agents`: compiled agent templates with tool switches and capability sets
-- `functions`: pure `fn` bytecode/expression trees
-- `graphs`: compiled `workflow` / `fx` operation DAGs
+- `types`: declared struct and alias descriptors (`name`, `type_params`, `alias`, `fields`) consumed by downstream bytecode, Wasm, and inspection backends
+- `enums`: declared algebraic enum variants and arities
+- `functions`: pure `fn` statement/expression trees (including `field_assign`, `match` `arms[].guard`, and lowered `+`/`str`, `range`, `contains`/`has_key`)
+- `graphs`: compiled `workflow` / `fx` operation DAGs (`__field_set` workflow nodes track struct field mutations cleanly inside DAG dataflow and `loop_out` exports)
+
+## Canonical IR Optimization (`--opt`)
+
+`ir.OptimizeModule` performs semantic-preserving IR-to-IR optimization on `dyadic.ir/1` before backend lowering (`vm`, `wasm`, `.dyc` serialization, or runtime execution):
+
+1. Folds constant arithmetic, comparison, boolean, unary, and string concatenation expressions.
+2. Simplifies algebraic identities (`x + 0`, `x * 1`, `x * 0`, `true && x`, `false || x`).
+3. Prunes constant `if true`/`if false` dead branches, `while false` loops, and unreachable statements after `return`, `break`, or `continue`.
+4. Trims unreachable pure DAG nodes (`const`, `pure_call`) while preserving effectful nodes and synchronized `ContentHash` / `ReviewSHA256` digests.
 
 ## Operation DAG Nodes (`IRNode`)
 

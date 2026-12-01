@@ -330,10 +330,11 @@ func (s *Server) definition(uri string, line, char int) any {
 	if word == "" {
 		return nil
 	}
+	dotted := dottedAt(doc.Text, line, char)
 	var span *lexer.Span
 	if d, ok := doc.Program.Caps[word]; ok {
 		span = &d.Span
-	} else if d, ok := doc.Program.Functions[word]; ok {
+	} else if d := findFuncForLSP(doc.Program, word, dotted); d != nil {
 		span = &d.Span
 	} else if d, ok := doc.Program.Roles[word]; ok {
 		span = &d.Span
@@ -360,24 +361,43 @@ func (s *Server) completions(uri string) []map[string]any {
 		{"label": "fn", "kind": 14},
 		{"label": "fx", "kind": 14},
 		{"label": "speculatable", "kind": 14},
+		{"label": "while", "kind": 14},
+		{"label": "break", "kind": 14},
+		{"label": "continue", "kind": 14},
+		{"label": "when", "kind": 14},
 		{"label": "cap", "kind": 14},
 		{"label": "role", "kind": 14},
 		{"label": "agent", "kind": 14},
 		{"label": "verify", "kind": 3},
 		{"label": "require approval", "kind": 15},
+		{"label": "Option", "kind": 13},
+		{"label": "Result", "kind": 13},
 		{"label": "io.print", "kind": 3},
 		{"label": "net.fetch", "kind": 3},
 		{"label": "net.search", "kind": 3},
 		{"label": "fs.read", "kind": 3},
 		{"label": "fs.write", "kind": 3},
+		{"label": "fs.exists", "kind": 3},
+		{"label": "fs.list", "kind": 3},
+		{"label": "workspace.patch", "kind": 3},
+		{"label": "workspace.read_lines", "kind": 3},
 		{"label": "memory.read", "kind": 3},
 		{"label": "memory.write", "kind": 3},
 		{"label": "memory.list", "kind": 3},
+		{"label": "shell.exec", "kind": 3},
 		{"label": "agent.run", "kind": 3},
 		{"label": "map", "kind": 3},
 		{"label": "filter", "kind": 3},
 		{"label": "fold", "kind": 3},
+		{"label": "split", "kind": 3},
+		{"label": "join", "kind": 3},
+		{"label": "trim", "kind": 3},
+		{"label": "replace", "kind": 3},
+		{"label": "keys", "kind": 3},
+		{"label": "has_key", "kind": 3},
 		{"label": "sha256", "kind": 3},
+		{"label": "json_encode", "kind": 3},
+		{"label": "json_decode", "kind": 3},
 	}
 	if doc, ok := s.docs[uri]; ok && doc.Program != nil {
 		for name := range doc.Program.Functions {
@@ -435,18 +455,37 @@ func (s *Server) hover(uri string, line, char int) any {
 	if word == "" {
 		return nil
 	}
+	dotted := dottedAt(doc.Text, line, char)
 	var desc string
 	if doc.Program != nil {
 		if c, ok := doc.Program.Caps[word]; ok {
-			desc = fmt.Sprintf("```dyadic\ncap %s { effect %s, risk %s }\n```", c.Name, c.Effect, c.Risk)
-		} else if fn, ok := doc.Program.Functions[word]; ok {
+			if len(c.Commands) > 0 {
+				desc = fmt.Sprintf("```dyadic\ncap %s { effect %s, risk %s, commands %v }\n```", c.Name, c.Effect, c.Risk, c.Commands)
+			} else {
+				desc = fmt.Sprintf("```dyadic\ncap %s { effect %s, risk %s }\n```", c.Name, c.Effect, c.Risk)
+			}
+		} else if fn := findFuncForLSP(doc.Program, word, dotted); fn != nil {
 			kw := "fn"
 			if fn.Workflow {
 				kw = "workflow"
 			} else if fn.Effectful {
 				kw = "fx"
 			}
-			desc = fmt.Sprintf("```dyadic\n%s %s(...) -> %s\n```", kw, fn.Name, fn.ReturnType.Name)
+			tparams := ""
+			if len(fn.TypeParams) > 0 {
+				tparams = "<" + strings.Join(fn.TypeParams, ", ") + ">"
+			}
+			ps := make([]string, len(fn.Params))
+			for i, p := range fn.Params {
+				ps[i] = p.Name + ": " + p.Type.Name
+			}
+			desc = fmt.Sprintf("```dyadic\n%s %s%s(%s) -> %s\n```", kw, fn.Name, tparams, strings.Join(ps, ", "), fn.ReturnType.Name)
+		} else if ed, ok := doc.Program.Enums[word]; ok {
+			vars := make([]string, len(ed.Variants))
+			for i, v := range ed.Variants {
+				vars[i] = v.Name
+			}
+			desc = fmt.Sprintf("```dyadic\nenum %s { %s }\n```", ed.Name, strings.Join(vars, ", "))
 		} else if ag, ok := doc.Program.Agents[word]; ok {
 			desc = fmt.Sprintf("```dyadic\nagent %s using %s\n```", ag.Name, ag.Role)
 		} else if r, ok := doc.Program.Roles[word]; ok {
@@ -577,6 +616,51 @@ func wordAt(text string, line, char int) string {
 		end++
 	}
 	return ln[start:end]
+}
+
+func dottedAt(text string, line, char int) string {
+	lines := strings.Split(text, "\n")
+	if line < 0 || line >= len(lines) {
+		return ""
+	}
+	ln := lines[line]
+	if char < 0 || char >= len(ln) {
+		return ""
+	}
+	isDotIdent := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+	}
+	if !isDotIdent(ln[char]) {
+		return ""
+	}
+	start, end := char, char
+	for start > 0 && isDotIdent(ln[start-1]) {
+		start--
+	}
+	for end < len(ln) && isDotIdent(ln[end]) {
+		end++
+	}
+	return strings.Trim(ln[start:end], ".")
+}
+
+func findFuncForLSP(prog *types.Program, word, dotted string) *ast.FuncDecl {
+	if prog == nil {
+		return nil
+	}
+	if fn, ok := prog.Functions[word]; ok && fn != nil {
+		return fn
+	}
+	if dotted != "" {
+		if fn, ok := prog.QualifiedFunctions[dotted]; ok {
+			return fn
+		}
+		for qname, fn := range prog.QualifiedFunctions {
+			if strings.HasSuffix(qname, "."+dotted) || strings.HasSuffix(qname, "."+word) {
+				return fn
+			}
+		}
+	}
+	return nil
 }
 
 func readFrame(r *bufio.Reader) ([]byte, error) {

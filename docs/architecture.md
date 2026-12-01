@@ -16,19 +16,25 @@
                  |
                  v
        [ Core IR Builder ]        dyadic.ir/1 acyclic/bounded DAGs,
-        (internal/ir)             Futures, content hashes, review SHA-256
+        (internal/ir)             Futures, Types, content hashes, review SHA-256
                  |
                  v
-       [ Artifact Writer ]        Relocatable .dyc container (canonical JSON)
+       [ IR Optimizer (--opt) ]   Constant folding, algebraic identities,
+        (OptimizeModule)          dead branch/node pruning, re-hashed IR
+                 |
+                 v
+       [ Artifact Writer ]        Relocatable .dyc, dyadic.bc/1 (.dybc), Wasm 1.0
                  |
         +--------+--------+
         |                 |
         v                 v
-  [ Graph Runtime ]  [ Replay / Patch Engine ]
-  - Speculative reads   Compare prior IR + trace against new IR;
-  - Wave scheduler      reuse preserved nodes, halt external mutations
+  [ Graph / VM / Wasm ]  [ Replay / Patch Engine ]
+  - Speculative reads       Compare prior IR + trace against new IR;
+  - Wave scheduler          reuse preserved nodes, halt external mutations
   - Ratchet leases
   - Budget ledger
+  - Wasm structs/lists/enums/match/? + linear heap
+  - Self-hosted std.compiler executable IR emitter
   - Black Box Ed25519 chain -> dyadic.blackbox.bundle/1 + EvidenceBundle
 ```
 
