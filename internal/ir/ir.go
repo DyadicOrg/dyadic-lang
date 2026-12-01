@@ -29,6 +29,7 @@ type IRMatchArm struct {
 	LitKind  string   `json:"lit_kind,omitempty"`
 	Bind     string   `json:"bind,omitempty"`
 	Binds    []string `json:"binds,omitempty"`
+	Guard    *IRExpr  `json:"guard,omitempty"`
 	Body     IRExpr   `json:"body,omitempty"`
 	Stmts    []IRStmt `json:"stmts,omitempty"`
 }
@@ -47,6 +48,18 @@ type IREnum struct {
 	Name       string          `json:"name"`
 	TypeParams []string        `json:"type_params,omitempty"`
 	Variants   []IREnumVariant `json:"variants"`
+}
+
+type IRTypeField struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+type IRType struct {
+	Name       string        `json:"name"`
+	TypeParams []string      `json:"type_params,omitempty"`
+	Alias      string        `json:"alias,omitempty"`
+	Fields     []IRTypeField `json:"fields,omitempty"`
 }
 
 type IRTest struct {
@@ -198,6 +211,7 @@ type IRModule struct {
 	Roles        []IRRole     `json:"roles,omitempty"`
 	Agents       []IRAgent    `json:"agents,omitempty"`
 	Budgets      []IRBudget   `json:"budgets,omitempty"`
+	Types        []IRType     `json:"types,omitempty"`
 	Enums        []IREnum     `json:"enums,omitempty"`
 	Functions    []IRFunction `json:"functions,omitempty"`
 	Graphs       []IRGraph    `json:"graphs,omitempty"`
@@ -305,6 +319,9 @@ func normalizeExpr(e *IRExpr) {
 	normalizeStmts(e.Then)
 	normalizeStmts(e.Else)
 	for i := range e.Arms {
+		if e.Arms[i].Guard != nil {
+			normalizeExpr(e.Arms[i].Guard)
+		}
 		normalizeExpr(&e.Arms[i].Body)
 		normalizeStmts(e.Arms[i].Stmts)
 	}

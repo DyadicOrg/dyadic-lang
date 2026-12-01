@@ -185,6 +185,9 @@ func renderDMExpr(e *ir.IRExpr) string {
 			} else if arm.Bind != "" {
 				pat += "(" + arm.Bind + ")"
 			}
+			if arm.Guard != nil {
+				pat += " when " + renderDMExpr(arm.Guard)
+			}
 			if len(arm.Stmts) > 0 {
 				var ab strings.Builder
 				renderDMStmts(&ab, arm.Stmts, "")

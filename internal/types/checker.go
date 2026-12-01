@@ -751,6 +751,35 @@ func (c *checker) checkStmt(stmt ast.Stmt) Type {
 			}
 		}
 		return TypeVoid
+	case *ast.FieldAssignStmt:
+		targetT := c.checkExpr(s.Target)
+		valT := c.checkExpr(s.Value)
+		unwrapped := targetT.UnwrapTaint()
+		switch {
+		case unwrapped.Kind == "any":
+		case unwrapped.Kind == "map":
+			if unwrapped.Key != nil && unwrapped.Key.Kind != "str" && unwrapped.Key.Kind != "any" {
+				c.errf(s.Span, "field assignment on Map expects Str keys, got %s", unwrapped.Key.String())
+			}
+			if unwrapped.Elem != nil && !c.assignable(valT, *unwrapped.Elem) {
+				c.errf(s.Value.GetSpan(), "cannot assign %s to field %q expecting %s", valT.String(), s.Field, unwrapped.Elem.String())
+			}
+		case unwrapped.Fields != nil:
+			ft, ok := unwrapped.Fields[s.Field]
+			if !ok {
+				c.errf(s.Span, "type %s has no field %q", targetT.String(), s.Field)
+			} else if !c.assignable(valT, ft) {
+				c.errf(s.Value.GetSpan(), "cannot assign %s to field %s.%s expecting %s", valT.String(), targetT.String(), s.Field, ft.String())
+			}
+		default:
+			c.errf(s.Span, "cannot assign field %q on value of type %s", s.Field, targetT.String())
+		}
+		if valT.Tainted {
+			if id, ok := s.Target.(*ast.IdentExpr); ok {
+				c.env[id.Name] = TaintedOf(unwrapped)
+			}
+		}
+		return TypeVoid
 	case *ast.ReturnStmt:
 		if s.Value == nil {
 			return TypeVoid
@@ -991,6 +1020,18 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		}
 		return expected
 
+	case *ast.InterpStringExpr:
+		anyTainted := false
+		for _, part := range e.Parts {
+			if c.checkExpr(part).Tainted {
+				anyTainted = true
+			}
+		}
+		if anyTainted {
+			return TaintedOf(TypeStr)
+		}
+		return TypeStr
+
 	case *ast.UnaryExpr:
 		inner := c.checkExpr(e.Expr)
 		switch e.Op {
@@ -1032,6 +1073,33 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		switch e.Op {
 		case "==", "!=", "<", "<=", ">", ">=", "&&", "||":
 			res = TypeBool
+		case "..", "..=":
+			lu := lt.UnwrapTaint()
+			ru := rt.UnwrapTaint()
+			if (lu.Kind != "int" && lu.Kind != "any") || (ru.Kind != "int" && ru.Kind != "any") {
+				c.errf(e.Span, "range operator %s expects Int operands, got %s and %s", e.Op, lt.String(), rt.String())
+			}
+			res = ListOf(TypeInt)
+		case "in":
+			ru := rt.UnwrapTaint()
+			switch ru.Kind {
+			case "list":
+				if ru.Elem != nil && !c.assignable(lt.UnwrapTaint(), *ru.Elem) {
+					c.errf(e.Span, "cannot test membership of %s in %s", lt.String(), rt.String())
+				}
+			case "map":
+				if ru.Key != nil && !c.assignable(lt.UnwrapTaint(), *ru.Key) {
+					c.errf(e.Span, "cannot test key membership of %s in %s", lt.String(), rt.String())
+				}
+			case "str":
+				if lt.UnwrapTaint().Kind != "str" && lt.Kind != "any" {
+					c.errf(e.Span, "substring check with in expects Str, got %s", lt.String())
+				}
+			case "any":
+			default:
+				c.errf(e.Span, "operator in requires List, Map, or Str on right-hand side, got %s", rt.String())
+			}
+			return TypeBool
 		case "+":
 			if lt.UnwrapTaint().Kind == "str" || rt.UnwrapTaint().Kind == "str" {
 				res = TypeStr
@@ -1216,12 +1284,16 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		}
 		coveredVariants := make(map[string]bool)
 		hasWildcard := false
+		coveredTrue := false
+		coveredFalse := false
 
 		res := TypeVoid
 		for i, arm := range e.Arms {
 			saved := c.cloneEnv()
 			if arm.Pattern == "_" {
-				hasWildcard = true
+				if arm.Guard == nil {
+					hasWildcard = true
+				}
 			} else if enumDecl != nil && arm.LitKind == "" {
 				if arm.EnumName != "" && arm.EnumName != enumDecl.Name {
 					c.errf(arm.Span, "match pattern enum %q does not match subject enum %q", arm.EnumName, enumDecl.Name)
@@ -1234,9 +1306,18 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 					}
 				}
 				if matchedVariant == nil {
-					c.errf(arm.Span, "enum %q has no variant %q", enumDecl.Name, arm.Pattern)
+					if arm.EnumName == "" && len(arm.Binds) == 0 && len(arm.Pattern) > 0 && (arm.Pattern[0] >= 'a' && arm.Pattern[0] <= 'z') {
+						c.env[arm.Pattern] = subjT
+						if arm.Guard == nil {
+							hasWildcard = true
+						}
+					} else {
+						c.errf(arm.Span, "enum %q has no variant %q", enumDecl.Name, arm.Pattern)
+					}
 				} else {
-					coveredVariants[matchedVariant.Name] = true
+					if arm.Guard == nil {
+						coveredVariants[matchedVariant.Name] = true
+					}
 					armSubst := make(map[string]Type)
 					if len(enumDecl.TypeParams) > 0 {
 						unwrappedSubj := subjT.UnwrapTaint()
@@ -1263,9 +1344,33 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 						c.env[bname] = bt
 					}
 				}
+			} else if arm.LitKind == "" {
+				if len(arm.Binds) > 0 {
+					for _, bname := range arm.Binds {
+						c.env[bname] = TypeAny
+					}
+				} else if arm.Pattern != "" {
+					c.env[arm.Pattern] = subjT
+					if arm.Guard == nil {
+						hasWildcard = true
+					}
+				}
 			} else {
+				if arm.Guard == nil && arm.LitKind == "bool" {
+					if arm.Pattern == "true" {
+						coveredTrue = true
+					} else if arm.Pattern == "false" {
+						coveredFalse = true
+					}
+				}
 				for _, bname := range arm.Binds {
 					c.env[bname] = TypeAny
+				}
+			}
+			if arm.Guard != nil {
+				gt := c.checkExpr(arm.Guard)
+				if gt.UnwrapTaint().Kind != "bool" && gt.Kind != "any" {
+					c.errf(arm.Guard.GetSpan(), "match guard expects Bool, got %s", gt.String())
 				}
 			}
 
@@ -1299,6 +1404,13 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 			}
 			if len(missing) > 0 {
 				c.errf(e.Span, "non-exhaustive match on enum %q: missing variant(s) [%s]", enumDecl.Name, strings.Join(missing, ", "))
+			}
+		} else if enumDecl == nil && !hasWildcard && len(e.Arms) > 0 {
+			subjKind := subjT.UnwrapTaint().Kind
+			if subjKind == "any" || (subjKind == "bool" && coveredTrue && coveredFalse) {
+				// Covered dynamically or both Bool literals unguarded.
+			} else {
+				c.errf(e.Span, "non-exhaustive match on %s: missing unguarded fallback arm '_'", subjT.String())
 			}
 		}
 		return res

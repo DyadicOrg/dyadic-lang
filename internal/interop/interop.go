@@ -273,6 +273,9 @@ func exprToPOGValue(e ir.IRExpr, params map[string]any) any {
 			if len(arm.Binds) > 0 {
 				am["binds"] = append([]string(nil), arm.Binds...)
 			}
+			if arm.Guard != nil {
+				am["guard"] = exprToPOGValue(*arm.Guard, params)
+			}
 			if len(arm.Stmts) > 0 {
 				am["stmts"] = stmtsToPOG(arm.Stmts, params)
 			} else if arm.Body.Kind != "" {
@@ -351,7 +354,7 @@ func checkMatrixStmtsReason(stmts []ir.IRStmt) string {
 		switch st.Kind {
 		case "require_approval":
 			return "approval gates require workflow runtime"
-		case "assign", "index_assign":
+		case "assign", "index_assign", "field_assign":
 			return fmt.Sprintf("imperative state mutation (%s) exceeds pure immutable Matrix subset", st.Kind)
 		case "while", "break", "continue":
 			return fmt.Sprintf("unbounded loop control (%s) exceeds deterministic bounded Matrix subset", st.Kind)
@@ -396,6 +399,11 @@ func checkMatrixExprReason(e *ir.IRExpr) string {
 		}
 	case "match":
 		for _, arm := range e.Arms {
+			if arm.Guard != nil {
+				if r := checkMatrixExprReason(arm.Guard); r != "" {
+					return r
+				}
+			}
 			if r := checkMatrixStmtsReason(arm.Stmts); r != "" {
 				return r
 			}

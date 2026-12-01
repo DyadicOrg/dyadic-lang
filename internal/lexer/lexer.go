@@ -27,6 +27,8 @@ const (
 	Comma    Kind = ","
 	Colon    Kind = ":"
 	Dot      Kind = "."
+	DotDot   Kind = ".."
+	DotDotEq Kind = "..="
 	Assign   Kind = "="
 	Arrow    Kind = "->"
 	FatArrow Kind = "=>"
@@ -230,6 +232,26 @@ func (s *scanner) scanAll() ([]Token, error) {
 			continue
 		}
 		startLine, startCol, startOff := s.line, s.col, s.offset
+		if strings.HasPrefix(s.src[s.offset:], "..=") {
+			s.offset += 3
+			s.col += 3
+			out = append(out, Token{
+				Kind:   DotDotEq,
+				Lexeme: "..=",
+				Span:   Span{File: s.file, Line: startLine, Col: startCol, Offset: startOff, Length: 3},
+			})
+			continue
+		}
+		if strings.HasPrefix(s.src[s.offset:], "..") {
+			s.offset += 2
+			s.col += 2
+			out = append(out, Token{
+				Kind:   DotDot,
+				Lexeme: "..",
+				Span:   Span{File: s.file, Line: startLine, Col: startCol, Offset: startOff, Length: 2},
+			})
+			continue
+		}
 		if two := s.matchTwo(); two != "" {
 			s.offset += 2
 			s.col += 2
@@ -365,6 +387,8 @@ func (s *scanner) scanString() (Token, error) {
 				buf.WriteByte('"')
 			case '\\':
 				buf.WriteByte('\\')
+			case '$':
+				buf.WriteByte('$')
 			default:
 				return Token{}, fmt.Errorf("%s:%d:%d: unknown escape sequence \\%c", s.file, s.line, s.col-1, esc)
 			}

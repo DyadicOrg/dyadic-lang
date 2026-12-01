@@ -12,9 +12,10 @@ import (
 )
 
 type parser struct {
-	kind   project.FileKind
-	tokens []lexer.Token
-	pos    int
+	kind         project.FileKind
+	tokens       []lexer.Token
+	pos          int
+	inMatchGuard bool
 }
 
 // ParseFile parses source tokens enforcing the structural rules for kind.
@@ -953,6 +954,8 @@ func (p *parser) parseStmt() (ast.Stmt, error) {
 			return &ast.AssignStmt{Name: lhs.Name, Value: val, Span: opTok.Span}, nil
 		case *ast.IndexExpr:
 			return &ast.IndexAssignStmt{Target: lhs.Target, Index: lhs.Index, Value: val, Span: opTok.Span}, nil
+		case *ast.FieldExpr:
+			return &ast.FieldAssignStmt{Target: lhs.Target, Field: lhs.Field, Value: val, Span: opTok.Span}, nil
 		default:
 			return nil, fmt.Errorf("%s: invalid assignment target", opTok.Span)
 		}
@@ -1077,13 +1080,13 @@ func (p *parser) parseAnd() (ast.Expr, error) {
 }
 
 func (p *parser) parseEq() (ast.Expr, error) {
-	left, err := p.parseCmp()
+	left, err := p.parseIn()
 	if err != nil {
 		return nil, err
 	}
 	for p.check(lexer.Eq) || p.check(lexer.Neq) {
 		op := p.advance().Lexeme
-		right, err := p.parseCmp()
+		right, err := p.parseIn()
 		if err != nil {
 			return nil, err
 		}
@@ -1092,18 +1095,49 @@ func (p *parser) parseEq() (ast.Expr, error) {
 	return left, nil
 }
 
+func (p *parser) parseIn() (ast.Expr, error) {
+	left, err := p.parseCmp()
+	if err != nil {
+		return nil, err
+	}
+	for p.match(lexer.In) {
+		right, err := p.parseCmp()
+		if err != nil {
+			return nil, err
+		}
+		left = &ast.BinaryExpr{Op: "in", Left: left, Right: right, Span: left.GetSpan()}
+	}
+	return left, nil
+}
+
 func (p *parser) parseCmp() (ast.Expr, error) {
-	left, err := p.parseAdd()
+	left, err := p.parseRange()
 	if err != nil {
 		return nil, err
 	}
 	for p.check(lexer.Lt) || p.check(lexer.Lte) || p.check(lexer.Gt) || p.check(lexer.Gte) {
 		op := p.advance().Lexeme
-		right, err := p.parseAdd()
+		right, err := p.parseRange()
 		if err != nil {
 			return nil, err
 		}
 		left = &ast.BinaryExpr{Op: op, Left: left, Right: right, Span: left.GetSpan()}
+	}
+	return left, nil
+}
+
+func (p *parser) parseRange() (ast.Expr, error) {
+	left, err := p.parseAdd()
+	if err != nil {
+		return nil, err
+	}
+	if p.check(lexer.DotDot) || p.check(lexer.DotDotEq) {
+		op := p.advance().Lexeme
+		right, err := p.parseAdd()
+		if err != nil {
+			return nil, err
+		}
+		return &ast.BinaryExpr{Op: op, Left: left, Right: right, Span: left.GetSpan()}, nil
 	}
 	return left, nil
 }
@@ -1172,10 +1206,13 @@ func (p *parser) parsePostfix() (ast.Expr, error) {
 		}
 		if p.check(lexer.LParen) && (p.pos == 0 || p.cur().Span.Line == p.tokens[p.pos-1].Span.Line) {
 			p.advance()
+			prevGuard := p.inMatchGuard
+			p.inMatchGuard = false
 			var args []ast.Expr
 			for !p.check(lexer.RParen) {
 				arg, err := p.parseExpr()
 				if err != nil {
+					p.inMatchGuard = prevGuard
 					return nil, err
 				}
 				args = append(args, arg)
@@ -1183,6 +1220,7 @@ func (p *parser) parsePostfix() (ast.Expr, error) {
 					break
 				}
 			}
+			p.inMatchGuard = prevGuard
 			if _, err := p.expect(lexer.RParen, "closing call arguments"); err != nil {
 				return nil, err
 			}
@@ -1191,7 +1229,10 @@ func (p *parser) parsePostfix() (ast.Expr, error) {
 		}
 		if p.check(lexer.LBracket) && (p.pos == 0 || p.cur().Span.Line == p.tokens[p.pos-1].Span.Line) {
 			p.advance()
+			prevGuard := p.inMatchGuard
+			p.inMatchGuard = false
 			idx, err := p.parseExpr()
+			p.inMatchGuard = prevGuard
 			if err != nil {
 				return nil, err
 			}
@@ -1266,7 +1307,7 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 		return &ast.LiteralExpr{Kind: "float", Value: v, Span: tok.Span}, nil
 	case lexer.String:
 		p.advance()
-		return &ast.LiteralExpr{Kind: "string", Value: tok.Literal, Span: tok.Span}, nil
+		return p.parseStringToken(tok)
 	case lexer.Duration:
 		p.advance()
 		ms, err := parseDurationLexeme(tok.Lexeme)
@@ -1278,13 +1319,18 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 		p.advance()
 		return &ast.LiteralExpr{Kind: "bool", Value: tok.Kind == lexer.True, Span: tok.Span}, nil
 	case lexer.LParen:
+		prevGuard := p.inMatchGuard
+		p.inMatchGuard = false
 		if lam, ok, err := p.tryParseLambda(); err != nil {
+			p.inMatchGuard = prevGuard
 			return nil, err
 		} else if ok {
+			p.inMatchGuard = prevGuard
 			return lam, nil
 		}
 		p.advance()
 		inner, err := p.parseExpr()
+		p.inMatchGuard = prevGuard
 		if err != nil {
 			return nil, err
 		}
@@ -1296,10 +1342,13 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 		return p.parseMapLiteral()
 	case lexer.LBracket:
 		span := p.advance().Span
+		prevGuard := p.inMatchGuard
+		p.inMatchGuard = false
 		var items []ast.Expr
 		for !p.check(lexer.RBracket) {
 			it, err := p.parseExpr()
 			if err != nil {
+				p.inMatchGuard = prevGuard
 				return nil, err
 			}
 			items = append(items, it)
@@ -1307,6 +1356,7 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 				break
 			}
 		}
+		p.inMatchGuard = prevGuard
 		if _, err := p.expect(lexer.RBracket, "closing list literal"); err != nil {
 			return nil, err
 		}
@@ -1330,7 +1380,7 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 		return p.parseMatchExpr()
 	default:
 		if tok.Kind == lexer.Ident || isSoftKeyword(tok.Kind) {
-			if p.peekKind(1) == lexer.FatArrow {
+			if !p.inMatchGuard && p.peekKind(1) == lexer.FatArrow {
 				return p.parseSingleParamLambda()
 			}
 			p.advance()
@@ -1456,6 +1506,16 @@ func (p *parser) parseMatchArm() (ast.MatchArm, error) {
 		}
 	}
 
+	if p.match(lexer.When) {
+		prevGuard := p.inMatchGuard
+		p.inMatchGuard = true
+		guard, err := p.parseExpr()
+		p.inMatchGuard = prevGuard
+		if err != nil {
+			return arm, err
+		}
+		arm.Guard = guard
+	}
 	if _, err := p.expect(lexer.FatArrow, "in match arm"); err != nil {
 		return arm, err
 	}
@@ -1665,4 +1725,118 @@ func parseDurationLexeme(lex string) (int64, error) {
 	default:
 		return 0, fmt.Errorf("invalid duration %q", lex)
 	}
+}
+
+func (p *parser) parseStringToken(tok lexer.Token) (ast.Expr, error) {
+	lex := tok.Lexeme
+	if len(lex) < 2 || !strings.Contains(lex, "${") {
+		return &ast.LiteralExpr{Kind: "string", Value: tok.Literal, Span: tok.Span}, nil
+	}
+	raw := lex[1 : len(lex)-1]
+	var parts []ast.Expr
+	var lit strings.Builder
+	hasInterp := false
+
+	flushLit := func() {
+		if lit.Len() > 0 {
+			parts = append(parts, &ast.LiteralExpr{Kind: "string", Value: lit.String(), Span: tok.Span})
+			lit.Reset()
+		}
+	}
+
+	i := 0
+	for i < len(raw) {
+		if raw[i] == '\\' && i+1 < len(raw) {
+			i++
+			switch raw[i] {
+			case 'n':
+				lit.WriteByte('\n')
+			case 'r':
+				lit.WriteByte('\r')
+			case 't':
+				lit.WriteByte('\t')
+			case '"':
+				lit.WriteByte('"')
+			case '\\':
+				lit.WriteByte('\\')
+			case '$':
+				lit.WriteByte('$')
+			default:
+				lit.WriteByte(raw[i])
+			}
+			i++
+			continue
+		}
+		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
+			hasInterp = true
+			flushLit()
+			i += 2
+			start := i
+			depth := 1
+			inStr := false
+			esc := false
+			for i < len(raw) && depth > 0 {
+				ch := raw[i]
+				if inStr {
+					if esc {
+						esc = false
+					} else if ch == '\\' {
+						esc = true
+					} else if ch == '"' {
+						inStr = false
+					}
+					i++
+					continue
+				}
+				switch ch {
+				case '"':
+					inStr = true
+				case '{':
+					depth++
+				case '}':
+					depth--
+					if depth == 0 {
+						goto foundEnd
+					}
+				}
+				i++
+			}
+		foundEnd:
+			if depth != 0 {
+				return nil, fmt.Errorf("%s: unterminated string interpolation ${...}", tok.Span)
+			}
+			exprSrc := strings.TrimSpace(raw[start:i])
+			if exprSrc == "" {
+				return nil, fmt.Errorf("%s: empty string interpolation ${}", tok.Span)
+			}
+			subToks, err := lexer.Scan(tok.Span.File, exprSrc)
+			if err != nil {
+				return nil, err
+			}
+			for ti := range subToks {
+				subToks[ti].Span.Line = tok.Span.Line
+			}
+			subP := &parser{kind: p.kind, tokens: subToks}
+			subExpr, err := subP.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			if !subP.check(lexer.EOF) {
+				return nil, fmt.Errorf("%s: unexpected token %q in string interpolation", tok.Span, subP.cur().Lexeme)
+			}
+			parts = append(parts, subExpr)
+			i++ // consume '}'
+			continue
+		}
+		lit.WriteByte(raw[i])
+		i++
+	}
+	if !hasInterp {
+		return &ast.LiteralExpr{Kind: "string", Value: tok.Literal, Span: tok.Span}, nil
+	}
+	flushLit()
+	if len(parts) == 0 {
+		return &ast.LiteralExpr{Kind: "string", Value: "", Span: tok.Span}, nil
+	}
+	return &ast.InterpStringExpr{Parts: parts, Span: tok.Span}, nil
 }

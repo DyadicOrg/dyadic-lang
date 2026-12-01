@@ -49,6 +49,29 @@
         }
       }
     },
+    "types": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string" },
+          "type_params": { "type": "array", "items": { "type": "string" } },
+          "alias": { "type": "string" },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "type"],
+              "properties": {
+                "name": { "type": "string" },
+                "type": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
     "graphs": {
       "type": "array",
       "items": {

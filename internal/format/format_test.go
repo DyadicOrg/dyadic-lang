@@ -16,3 +16,16 @@ func TestCanonicalFormatPreservesCommentsAndIndentsBlocks(t *testing.T) {
 		t.Fatalf("format mismatch:\ngot:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestFormatWave2SyntaxRoundTrip(t *testing.T) {
+	dirty := "type P = {\n x: Int,\n}\n\nfn demo(p: P, n: Int) -> Str {\n p.x += 2\n let xs = 0..=5\n let ok = 3 in xs\n match n {\n v when v > 0 => \"pos=${p.x}\",\n _ => \"ok=${ok}\",\n }\n}\n"
+	want := "type P = {\n  x: Int,\n}\n\nfn demo(p: P, n: Int) -> Str {\n  p.x += 2\n  let xs = 0..=5\n  let ok = 3 in xs\n  match n {\n    v when v > 0 => \"pos=${p.x}\",\n    _ => \"ok=${ok}\",\n  }\n}\n"
+
+	got, err := Source("wave2.dy", dirty)
+	if err != nil {
+		t.Fatalf("Source failed on wave2 syntax: %v", err)
+	}
+	if got != want {
+		t.Fatalf("wave2 format mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}

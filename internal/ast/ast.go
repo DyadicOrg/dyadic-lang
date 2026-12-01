@@ -258,6 +258,16 @@ type IndexAssignStmt struct {
 func (s *IndexAssignStmt) stmtNode()           {}
 func (s *IndexAssignStmt) GetSpan() lexer.Span { return s.Span }
 
+type FieldAssignStmt struct {
+	Target Expr       `json:"target"`
+	Field  string     `json:"field"`
+	Value  Expr       `json:"value"`
+	Span   lexer.Span `json:"span"`
+}
+
+func (s *FieldAssignStmt) stmtNode()           {}
+func (s *FieldAssignStmt) GetSpan() lexer.Span { return s.Span }
+
 type ReturnStmt struct {
 	Value Expr       `json:"value"`
 	Span  lexer.Span `json:"span"`
@@ -297,6 +307,14 @@ type LiteralExpr struct {
 
 func (e *LiteralExpr) exprNode()           {}
 func (e *LiteralExpr) GetSpan() lexer.Span { return e.Span }
+
+type InterpStringExpr struct {
+	Parts []Expr     `json:"parts"`
+	Span  lexer.Span `json:"span"`
+}
+
+func (e *InterpStringExpr) exprNode()           {}
+func (e *InterpStringExpr) GetSpan() lexer.Span { return e.Span }
 
 type IdentExpr struct {
 	Name string     `json:"name"`
@@ -428,6 +446,7 @@ type MatchArm struct {
 	LitKind  string     `json:"lit_kind,omitempty"`
 	Bind     string     `json:"bind,omitempty"`
 	Binds    []string   `json:"binds,omitempty"`
+	Guard    Expr       `json:"guard,omitempty"`
 	Body     Expr       `json:"body,omitempty"`
 	Stmts    []Stmt     `json:"stmts,omitempty"`
 	Span     lexer.Span `json:"span"`

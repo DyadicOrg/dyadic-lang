@@ -69,6 +69,25 @@ func Compile(prog *types.Program) (*IRModule, error) {
 		mod.Budgets = append(mod.Budgets, convertBudget(b.Spec, k))
 	}
 
+	for _, k := range sortedKeys(prog.Types) {
+		td := prog.Types[k]
+		it := IRType{
+			Name:       td.Name,
+			TypeParams: append([]string(nil), td.TypeParams...),
+		}
+		if len(td.Alias.Fields) > 0 {
+			for _, f := range td.Alias.Fields {
+				it.Fields = append(it.Fields, IRTypeField{
+					Name: f.Name,
+					Type: formatTypeRef(f.Type),
+				})
+			}
+		} else {
+			it.Alias = formatTypeRef(td.Alias)
+		}
+		mod.Types = append(mod.Types, it)
+	}
+
 	for _, k := range sortedKeys(prog.Enums) {
 		ed := prog.Enums[k]
 		var variants []IREnumVariant
@@ -320,6 +339,42 @@ func compileGraph(prog *types.Program, fn *ast.FuncDecl, canonName string) (IRGr
 				Op:        "pure_call",
 				Symbol:    "__index_set",
 				Inputs:    lowered.Args,
+				DependsOn: deps,
+				Span:      s.Span,
+			}
+			b.addNode(node)
+			if bindName != "" {
+				b.boundRef[bindName] = FutureRef{Node: id}
+			}
+			g.ResultNode = id
+
+		case *ast.FieldAssignStmt:
+			depsMap := make(map[string]bool)
+			lowered := lowerStmt(s, b.boundRef, depsMap, prog)
+			bindName := ""
+			if idExpr, ok := s.Target.(*ast.IdentExpr); ok {
+				bindName = idExpr.Name
+			}
+			slug := "setf_" + bindName
+			if bindName == "" {
+				slug = "set_field"
+			}
+			id := b.allocID(slug)
+			deps := sortedKeys(depsMap)
+			inputs := []IRExpr{}
+			if len(lowered.Args) >= 2 {
+				inputs = []IRExpr{
+					lowered.Args[0],
+					{Kind: "lit", LitKind: "string", Value: s.Field},
+					lowered.Args[1],
+				}
+			}
+			node := IRNode{
+				ID:        id,
+				Bind:      bindName,
+				Op:        "pure_call",
+				Symbol:    "__field_set",
+				Inputs:    inputs,
 				DependsOn: deps,
 				Span:      s.Span,
 			}
@@ -682,6 +737,14 @@ func collectLoopVarsStmt(st ast.Stmt, reads, writes map[string]bool) {
 		}
 		collectLoopVarsExpr(s.Index, reads)
 		collectLoopVarsExpr(s.Value, reads)
+	case *ast.FieldAssignStmt:
+		if id, ok := s.Target.(*ast.IdentExpr); ok {
+			reads[id.Name] = true
+			writes[id.Name] = true
+		} else {
+			collectLoopVarsExpr(s.Target, reads)
+		}
+		collectLoopVarsExpr(s.Value, reads)
 	case *ast.ForStmt:
 		collectLoopVarsExpr(s.Iterable, reads)
 		for _, bst := range s.Body {
@@ -754,10 +817,15 @@ func collectLoopVarsExpr(expr ast.Expr, reads map[string]bool) {
 	case *ast.MatchExpr:
 		collectLoopVarsExpr(e.Subject, reads)
 		for _, arm := range e.Arms {
+			collectLoopVarsExpr(arm.Guard, reads)
 			for _, st := range arm.Stmts {
 				collectLoopVarsStmt(st, reads, make(map[string]bool))
 			}
 			collectLoopVarsExpr(arm.Body, reads)
+		}
+	case *ast.InterpStringExpr:
+		for _, part := range e.Parts {
+			collectLoopVarsExpr(part, reads)
 		}
 	}
 }
@@ -796,6 +864,20 @@ func lowerStmt(st ast.Stmt, bound map[string]FutureRef, deps map[string]bool, pr
 			Args: []IRExpr{
 				lowerExpr(s.Target, bound, deps, prog),
 				lowerExpr(s.Index, bound, deps, prog),
+				lowerExpr(s.Value, bound, deps, prog),
+			},
+		}
+	case *ast.FieldAssignStmt:
+		rootName := ""
+		if id, ok := s.Target.(*ast.IdentExpr); ok {
+			rootName = id.Name
+		}
+		return IRStmt{
+			Kind:      "field_assign",
+			Name:      rootName,
+			IndexName: s.Field,
+			Args: []IRExpr{
+				lowerExpr(s.Target, bound, deps, prog),
 				lowerExpr(s.Value, bound, deps, prog),
 			},
 		}
@@ -859,6 +941,31 @@ func lowerExpr(expr ast.Expr, bound map[string]FutureRef, deps map[string]bool, 
 	switch e := expr.(type) {
 	case *ast.LiteralExpr:
 		return IRExpr{Kind: "lit", LitKind: e.Kind, Value: e.Value}
+	case *ast.InterpStringExpr:
+		if len(e.Parts) == 0 {
+			return IRExpr{Kind: "lit", LitKind: "string", Value: ""}
+		}
+		partAsStr := func(part ast.Expr) IRExpr {
+			le := lowerExpr(part, bound, deps, prog)
+			if le.Kind == "lit" && le.LitKind == "string" {
+				return le
+			}
+			if prog != nil && prog.ExprTypes != nil {
+				if pt, ok := prog.ExprTypes[part]; ok && pt.UnwrapTaint().Kind == "str" {
+					return le
+				}
+			}
+			return IRExpr{Kind: "call", Name: "str", Args: []IRExpr{le}}
+		}
+		acc := partAsStr(e.Parts[0])
+		for _, part := range e.Parts[1:] {
+			acc = IRExpr{
+				Kind: "binary",
+				Name: "+",
+				Args: []IRExpr{acc, partAsStr(part)},
+			}
+		}
+		return acc
 	case *ast.IdentExpr:
 		if bound != nil {
 			if ref, ok := bound[e.Name]; ok {
@@ -919,6 +1026,39 @@ func lowerExpr(expr ast.Expr, bound map[string]FutureRef, deps map[string]bool, 
 				return IRExpr{Kind: "call", Name: resolvedCallName(prog, call), Args: args}
 			}
 		}
+		if e.Op == ".." {
+			return IRExpr{
+				Kind: "call",
+				Name: "range",
+				Args: []IRExpr{lowerExpr(e.Left, bound, deps, prog), lowerExpr(e.Right, bound, deps, prog)},
+			}
+		}
+		if e.Op == "..=" {
+			hi := IRExpr{
+				Kind: "binary",
+				Name: "+",
+				Args: []IRExpr{
+					lowerExpr(e.Right, bound, deps, prog),
+					{Kind: "lit", LitKind: "int", Value: int64(1)},
+				},
+			}
+			return IRExpr{
+				Kind: "call",
+				Name: "range",
+				Args: []IRExpr{lowerExpr(e.Left, bound, deps, prog), hi},
+			}
+		}
+		if e.Op == "in" {
+			l := lowerExpr(e.Left, bound, deps, prog)
+			r := lowerExpr(e.Right, bound, deps, prog)
+			callName := "contains"
+			if prog != nil && prog.ExprTypes != nil {
+				if rt, ok := prog.ExprTypes[e.Right]; ok && rt.UnwrapTaint().Kind == "map" {
+					callName = "has_key"
+				}
+			}
+			return IRExpr{Kind: "call", Name: callName, Args: []IRExpr{r, l}}
+		}
 		return IRExpr{
 			Kind: "binary",
 			Name: e.Op,
@@ -978,12 +1118,18 @@ func lowerExpr(expr ast.Expr, bound map[string]FutureRef, deps map[string]bool, 
 			for si, st := range arm.Stmts {
 				stmts[si] = lowerStmt(st, bound, deps, prog)
 			}
+			var guardIR *IRExpr
+			if arm.Guard != nil {
+				ge := lowerExpr(arm.Guard, bound, deps, prog)
+				guardIR = &ge
+			}
 			arms[i] = IRMatchArm{
 				EnumName: arm.EnumName,
 				Pattern:  arm.Pattern,
 				LitKind:  arm.LitKind,
 				Bind:     arm.Bind,
 				Binds:    append([]string(nil), arm.Binds...),
+				Guard:    guardIR,
 				Body:     lowerExpr(arm.Body, bound, deps, prog),
 				Stmts:    stmts,
 			}
