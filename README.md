@@ -1,125 +1,156 @@
-# dyadic-lang
+# Dyadic
 
-`dyadic-lang` is a capability-typed programming language, compiler, stack bytecode VM (`dyadic.bc/1`), WebAssembly binary backend (`.wasm`), core DAG IR (`dyadic.ir/1`), Black Box evidence verifier, and Language Server built around verifiable execution graphs and agent workflows.
+Dyadic (`dyadic-lang`) is a general-purpose, capability-oriented programming language built around a single portable intermediate representation ([`dyadic.ir/1`](docs/ir-spec.md)).
 
-Pure functions (`fn`), effectful functions (`fx`), and durable operation graphs (`workflow`) compile into content-addressed DAGs with explicit capability grants, command-prefixed `shell.exec` allowlists, taint tracking (`Tainted<T>`), generic types/enums/functions (`Option<T>`, `Result<T, E>`), first-class `fn(A) -> R` function values, `?` error propagation, `while` / `break` / `continue` and bounded `for` loops, compound assignment (`+=`, `-=`, `*=`, `/=`) and map/list index mutation (`m[k] = v`), module-qualified imports, algebraic enums with exhaustive `match`, lambdas and collection pipelines (`|>`), atomic workspace patching (`workspace.patch`), durable idempotency ledgers, model roles with fallback routing, resource budgets, embedded `test` blocks, an interactive REPL, and Ed25519 hash-chained execution traces (`dyadic.blackbox.bundle/1`).
+Pure functions (`fn`), effectful functions (`fx`), durable concurrent workflows (`workflow`), algebraic types and pattern matching, bytecode execution (`dyadic.bc/1`), WebAssembly 1.0 compilation, selective content-addressed replay, and fail-closed Black Box audit evidence all operate over the same canonical IR.
 
-## Design Principles
+Licensed under the [Apache License, Version 2.0](LICENSE).
 
-1. **Capabilities and Finite Leases**: External effects require explicit `cap` declarations with risk tiers (`read < safe < mutate < danger`). The runtime issues single-use leases bound to run, node, and canonical argument digest under system rules (`allow`, `ask`, `deny`).
-2. **Typed Taint Tracking**: Untrusted network inputs return `Tainted<T>` and cannot cross into agents or mutating sinks without `verify(...)`.
-3. **Bounded Speculation**: Only `speculatable fx` declarations restricted to clean `read` capabilities may prefetch concurrently before downstream steps resolve.
-4. **Module Isolation and `pub` Visibility**: Cross-module references enforce `import` resolution and explicit `pub` visibility, verified alongside `dyadic.lock` source hashes (`--locked`).
-5. **Content-Addressed Selective Replay**: Every node hashes its normalized operation, inputs, modifiers, and upstream dependency hashes. `dyadic replay` reuses `preserved` outputs while blocking blind re-execution of `mutate` / `danger` effects.
-6. **Write-Ahead Black Box Evidence**: Mutating nodes log pre-execution events in `enforce` mode, seal RFC 8785 canonical JSON events in a SHA-256 chain with salted content commitments, and sign checkpoints with Ed25519 (`dyadic.blackbox.bundle/1`).
+## Why Dyadic
 
-## Bootstrap Compiler Host
+Instead of stitching together separate tools for type checking, sandboxing, workflow orchestration, bytecode/Wasm execution, and audit trails, Dyadic unifies them through one compiler frontend and one canonical IR:
 
-`dyadic` is currently implemented as a bootstrap toolchain in dependency-free Go (`Go 1.26+` stdlib only) while standard library modules and the self-hosted tokenizer and IR compiler frontend (`std/core.dyt`, `std/text.dy`, `std/collections.dy`, `std/verify.dy`, `std/math.dy`, `std/selfhost.dy`, `std/compiler.dy`) are written directly in Dyadic. Programs compile down to:
+1. **Canonical IR as Source of Truth (`dyadic.ir/1`)**: Type, effect, and taint checks run before lowering to canonical IR (`.dyc`). Optimization (`--opt`), VM bytecode compilation (`internal/vm`), WebAssembly 1.0 emission (`internal/wasm`), workflow scheduling (`internal/runtime`), selective replay (`internal/replay`), and Matrix/POG interoperability (`internal/interop`) all consume `dyadic.ir/1`.
+2. **Purity and Explicit Capabilities (`fn` vs. `fx` / `workflow`)**: Pure `fn` declarations cannot invoke host effects or read ambient external state. Effectful operations must declare capabilities (`cap`) with ordered risk levels (`read < safe < mutate < danger`), explicit signatures (`with [...]`), resource scopes (`hosts`, `paths`, `commands`), and runtime attenuation via `.dys` policy rules.
+3. **Static Taint Boundaries (`Tainted<T>`)**: Untrusted inputs carry `Tainted<T>` and cannot flow into mutating or dangerous sinks without `verify(...)` or explicit `require approval(...)` gates.
+4. **Multiple Verified Targets**: Execute workflows directly on the DAG scheduler, compile pure code into `dyadic.bc/1` stack bytecode, emit standalone WebAssembly 1.0 binaries with linear memory (`--target wasm`), or export pure subsets to `.dm` and `/v1/pog`.
+5. **Write-Ahead Black Box Evidence**: In `enforce` mode with `audit write_ahead`, mutating operations record RFC 8785 UTF-16 canonical JSON envelopes chained via SHA-256 and signed with Ed25519 checkpoints (`dyadic.blackbox.bundle/1`).
+6. **Self-Hosted Compiler (`std.compiler`)**: `std/selfhost.dy` and `std/compiler.dy` tokenize, validate purity, resolve workflow dataflow `$future` dependencies, and emit schema-valid `dyadic.ir/1` JSON executable across the VM, workflow runtime, and Wasm 1.0 (tested through Stage 2 self-compilation).
 
-- `dyadic.ir/1` (`.dyc`) portable DAG artifacts
-- `dyadic.bc/1` (`.dybc`) deterministic stack VM bytecode (`dyadic disasm`, `dyadic run --vm` / `dyadic run foo.dybc`)
-- Binary WebAssembly 1.0 (`.wasm`) modules with `Int`, `Float` (`f64`), `Bool`, `while`/`for`/`break`/`continue` control flow, and linear-memory UTF-8 `Str` bump allocation (`dyadic build --target wasm`)
+## Design Scope (v0.2.0 Implemented vs. Roadmap)
 
-## File Extensions
+| Area | Available in v0.2.0 | Planned Roadmap |
+|---|---|---|
+| Core language (`fn`, `fx`, `workflow`, structs, enums, maps, generics, lambdas, `?`, loops, `match`, `test`) | Implemented | Ongoing ergonomics and richer diagnostics |
+| Portable IR (`dyadic.ir/1`) and `--opt` IR optimizer | Implemented | Whole-program specialization and link-time optimization |
+| Execution targets | Go DAG runtime, `dyadic.bc/1` VM, WebAssembly 1.0 | Native AOT `.dyl` codegen backend (extension reserved in ADR-0002) |
+| Capability security and `Tainted<T>` enforcement | Static compile checks + runtime leases + `.dys` policy rules | Fine-grained effect polymorphism and low-level memory region controls |
+| AI and agent abstractions | Optional first-class `role`, `agent`, `budget`, `within`, `agent.run` primitives | Pluggable inference providers and distributed worker transport |
+| Developer tooling | CLI, `--opt` IR optimizer, REPL, stdio LSP, formatter, TextMate grammar | Editor extensions and package registry workflows |
 
-- `.dy`: Primary Dyadic source modules
-- `.dyt`: Interfaces, types, enums, capability contracts, roles, and signature-only declarations
-- `.dyw`: Standalone durable workflows
-- `.dyp`: Package and reusable capability bundle definitions (`package`, `version`, `requires`)
-- `.dys`: System runtime policy (`mode enforce | permissive | observe`), audit, budget defaults, and `allow` / `ask` / `deny` rules
-- `.dyc`: Compiled `dyadic.ir/1` artifact container (`program`, `library`, or `workflow`)
-- `.dyl`: Reserved for future native OS library linking (explicitly rejected at compile time with guidance pointing to `.dyc`)
-- `dyadic.toml` / `dyadic.lock`: Project manifest and capability-audited lockfile
+General-purpose programs and WebAssembly modules require no AI roles or model configuration to compile or execute.
 
-See [docs/file-extensions.md](docs/file-extensions.md) and [docs/adr/0002-file-extensions-and-dyl-reservation.md](docs/adr/0002-file-extensions-and-dyl-reservation.md) for details.
+## Installation
 
-## Quick Start
+### Prerequisites
 
-Build and test the toolchain (`Go 1.26+`, zero external module dependencies):
+- **Go 1.26+** (zero third-party Go module dependencies)
+- **Node.js 24+** (optional, for executing compiled `.wasm` tests)
 
-```sh
-go test -race ./...
+### Install with Go or Build from Source
+
+```bash
+go install github.com/DyadicOrg/dyadic-lang/cmd/dyadic@v0.2.0
+dyadic version
+```
+
+Or build directly from a clone:
+
+```bash
+git clone https://github.com/DyadicOrg/dyadic-lang.git
+cd dyadic-lang
 go build -o dyadic ./cmd/dyadic
+./dyadic version
 ```
 
-Run built-in language tests across the standard library and examples:
+Pre-built binaries and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/DyadicOrg/dyadic-lang/releases) for Linux (`amd64`, `arm64`), macOS (`amd64`, `arm64`), and Windows (`amd64`, `arm64`).
 
-```sh
-dyadic test std
-dyadic test examples/hello
-dyadic test examples/research-agent
-dyadic test examples/wasm-math
+## Quickstart
+
+### Pure Functions, Generics, and WebAssembly (`examples/wasm-math`)
+
+```bash
+./dyadic test examples/wasm-math
+./dyadic build examples/wasm-math --target wasm -o build/math.wasm
+./dyadic build examples/wasm-math --target vm -o build/math.dybc
+./dyadic run build/math.dybc --graph fib --param n=10
 ```
 
-Compile and run the `hello` example:
+### Capability-Gated Workflow with Black Box Evidence (`examples/research-agent`)
 
-```sh
-dyadic check examples/hello
-dyadic build examples/hello -o hello.dyc
-dyadic run hello.dyc --bundle hello.bundle.json
-dyadic verify hello.bundle.json
+```bash
+./dyadic check examples/research-agent
+./dyadic test examples/research-agent
+./dyadic build examples/research-agent --target ir -o build/research.dyc
+./dyadic run build/research.dyc \
+  --sandbox ./sandbox \
+  --approve \
+  --param url=https://dyadic.app/docs \
+  --bundle build/research.bundle.json
+./dyadic verify build/research.bundle.json
 ```
 
-Compile and run the multi-extension `research-agent` example (`.dyt` + `.dys` + `.dyp` + `.dyw`):
+### Create a New Workspace
 
-```sh
-dyadic check examples/research-agent
-dyadic build examples/research-agent -o research.dyc
-dyadic run research.dyc --approve --sandbox ./tmp-sandbox --param url=https://dyadic.app/docs --bundle research.bundle.json
-dyadic verify research.bundle.json
+```bash
+./dyadic init my-app
+cd my-app
+../dyadic check .
+../dyadic build -o build/my-app.dyc .
+../dyadic run build/my-app.dyc
 ```
 
-Compile pure Dyadic functions directly to WebAssembly or inspect VM bytecode:
+## File Types
 
-```sh
-dyadic build examples/wasm-math -o math.wasm
-dyadic build examples/wasm-math --target vm -o math.dybc
-dyadic disasm examples/wasm-math
-```
-
-Export a workflow graph as a Dyadic Server `/v1/pog` plan or check pure Matrix (`.dm`) compatibility:
-
-```sh
-dyadic export-pog examples/research-agent --param url=https://dyadic.app/docs
-dyadic matrix-check examples/hello
-```
+- `.dy`: Primary Dyadic source files (`fn`, `fx`, `workflow`, `type`, `enum`, `cap`, `role`, `agent`, `budget`, `test`)
+- `.dyt`: Contract and type interfaces (bodyless signatures, structs, enums, capabilities, roles)
+- `.dyw`: Standalone workflow files
+- `.dyp`: Package and skill bundle declarations (`package`, `version`, `requires`)
+- `.dys`: Runtime and policy defaults (`system`, `mode`, `audit`, `budget`, `allow`, `ask`, `deny`)
+- `.dyc`: Compiled canonical `dyadic.ir/1` artifact (`program`, `library`, or `workflow`)
+- `.dyl`: Reserved per [ADR-0002](docs/adr/0002-file-extensions-and-dyl-reservation.md) for future native OS library linking
 
 ## CLI Commands
 
-- `dyadic check <path>`: Parse and run static type, purity, module visibility, capability, speculation, and taint checks (`--locked`, `--json`)
-- `dyadic build <path>`: Compile workspace or source to `--target ir` (`.dyc`), `--target vm` (`.dybc`), or `--target wasm` (`.wasm`), optionally passing `--opt` for canonical IR optimization
-- `dyadic run <path-or-artifact>`: Execute a workflow, pure function, `.dyc` IR, or `.dybc` bytecode with sandbox, budget, leases, memory, durable idempotency ledger (`--ledger`, `--idempotency-key`), `--opt`, `--vm`, `--shell`, fallback routing, and Black Box bundle / trace export
-- `dyadic test <path>`: Discover and execute all `test "..." { ... }` blocks across stdlib, workspaces, and workflows
-- `dyadic disasm <path-or-.dyc>`: Print stack bytecode instructions (`dyadic.bc/1`) for compiled pure functions and closures (supports `--opt`)
-- `dyadic inspect <path-or-artifact>`: Print IR/bytecode metadata, capabilities, DAG nodes, dependencies, content hashes, `--opt` IR output, and optional `--schema` validation
-- `dyadic verify <file.json>`: Cryptographically verify a Black Box bundle or validate `--schema` `dyadic.ir/1` / `dyadic.evidence/1` files
-- `dyadic replay --prev <a.dyc> --trace <trace.json> --next <b.dyc>`: Classify nodes (`preserved`, `recheck`, `redo`, `blocked_effect`) and safely replay
-- `dyadic export-pog <path-or-.dyc>`: Export DAG to `/v1/pog` plan JSON (or POST live with `--submit <url> --token <bearer>`)
-- `dyadic matrix-check <path-or-.dyc>`: Report compatibility with pure deterministic Matrix (`.dm`)
-- `dyadic matrix-export <path-or-.dyc>`: Export pure Matrix-compatible functions as `.dm` source (`-o` or stdout)
-- `dyadic lsp`: Run workspace-aware stdio JSON-RPC Language Server (`publishDiagnostics`, `documentSymbol`, `definition`, `completion`, `hover`, including dotted `mod.fn`, struct/enum/local navigation, and dot-completions)
-- `dyadic repl`: IR-first interactive session with `:type`, `:ir`, `:bc`, `:reset`, and `std.*` imports
-- `dyadic fmt <path>`: Comment-preserving canonical formatter (`--check`)
-- `dyadic init <dir>`: Scaffold `dyadic.toml`, `dyadic.lock`, and `src/main.dy`
+- `dyadic check <path>`: Parse and run type, capability, taint, and policy checks
+- `dyadic build [--target ir|vm|wasm] [--opt] [--lock] [-o path] <path>`: Compile to `.dyc`, `.dybc`, or `.wasm`
+- `dyadic run [--vm] [--opt] [--graph name] [--param k=v] [--sandbox dir] [--approve] [--shell] [--bundle path] [--trace path] <path>`: Run source, `.dyc`, or `.dybc`
+- `dyadic test <path>`: Execute embedded `test "..." { ... }` blocks
+- `dyadic disasm [--opt] <path>`: Disassemble pure functions into `dyadic.bc/1` bytecode instructions
+- `dyadic inspect [--schema] [--opt] <path>`: Print IR/bytecode summary, capabilities, and budgets
+- `dyadic verify [--schema] <path>`: Verify a Black Box evidence bundle or IR/evidence schema conformance
+- `dyadic replay --prev <a.dyc> --trace <trace.json> --next <b.dyc>`: Compute content-addressed selective replay plan and re-run safely
+- `dyadic export-pog [--submit url --token bearer] <path>`: Export workflow DAG as a `dyadic.pog.plan/1` manifest
+- `dyadic matrix-check <path>` / `dyadic matrix-export [-o out.dm] <path>`: Check and export deterministic pure subsets as Matrix (`.dm`)
+- `dyadic fmt [--check] <path>`: Format `.dy`, `.dyt`, `.dyw`, `.dyp`, `.dys` source files
+- `dyadic lsp`: Run stdio Language Server Protocol server (diagnostics, hover, definitions, dot-completions)
+- `dyadic repl`: Interactive expression, declaration, type, and bytecode shell
+- `dyadic init [dir]`: Initialize a new Dyadic project (`dyadic.toml`, `dyadic.lock`, `src/main.dy`)
+- `dyadic version`: Print toolchain and IR/bytecode/evidence schema versions
 
-## Repository Layout
+## Repository Structure
 
-- `cmd/dyadic/`: CLI binary entrypoint and integration tests
-- `internal/project/`: Extension taxonomy, `dyadic.toml` / `dyadic.lock`, deterministic discovery
-- `internal/lexer/`, `internal/ast/`, `internal/parser/`: Comment-preserving scanner, typed AST, recursive-descent parser (including string interpolation, ranges, `in`, struct field assignment, and `when` guards)
-- `internal/types/`: Static type, purity, module/visibility, exhaustive `match` (with guards), capability attenuation, speculation, and taint checker (including `Tainted<Str>` interpolation flow)
-- `internal/ir/`: `dyadic.ir/1` DAG compiler, `OptimizeModule` IR optimizer (`--opt`), topological sort, content hashes, `.dyc` codec
-- `internal/vm/`: `dyadic.bc/1` bytecode compiler, step-bounded stack VM, and disassembler
-- `internal/wasm/`: Direct binary WebAssembly 1.0 (`.wasm`) compiler backend (`Int`, `Float`, bounded loops, linear memory `Str`, structs, lists, enums, `match`, `?`, `contains`, `slice`, `starts_with`, `ends_with`, `sum`, `min`, `max`, `reverse`, short-circuit boolean logic)
-- `internal/blackbox/`: RFC 8785 canonical JSON, salted commitments, Ed25519 checkpoint signer and verifier
-- `internal/runtime/`: Concurrent wave scheduler, Ratchet single-use leases, budget tracker, scoped memory, durable idempotency ledger, atomic `workspace.patch`, fallback/free-only routing, sandboxed host adapters, and `test` runner
-- `internal/replay/`: Selective replay planner and guarded re-executor
-- `internal/interop/`: `/v1/pog` plan exporter/HTTP submitter and pure Matrix compatibility analyzer
-- `internal/format/`: Canonical comment-preserving source formatter
-- `internal/lsp/`: Workspace-aware Language Server Protocol server over stdio
-- `std/`: Standard library embedded via `std.BuiltinModules` ([core.dyt](std/core.dyt), [text.dy](std/text.dy), [collections.dy](std/collections.dy), [verify.dy](std/verify.dy), [math.dy](std/math.dy), [selfhost.dy](std/selfhost.dy), executable IR compiler [compiler.dy](std/compiler.dy))
-- `schemas/`: JSON Schemas for `dyadic.ir/1` and `dyadic.evidence/1`
+- `cmd/dyadic/`: CLI, REPL, `--opt` and Stage 2 self-hosting bootstrap tests
+- `internal/lexer/`, `internal/ast/`, `internal/parser/`: Lossless lexer, typed AST, and parser
+- `internal/types/`: Type inference, generics, purity, capability subset, and `Tainted<T>` checker
+- `internal/ir/`: Canonical `dyadic.ir/1` representation, builder, digests, and `--opt` IR optimizer
+- `internal/runtime/`: Concurrent DAG scheduler, pure evaluator, capability leases, budgets, and durability ledger
+- `internal/vm/`: Stack bytecode compiler and bounded VM (`dyadic.bc/1`)
+- `internal/wasm/`: Standalone WebAssembly 1.0 compiler with linear memory and runtime helpers
+- `internal/replay/`: Content-addressed selective replay analyzer and re-executor
+- `internal/blackbox/`: RFC 8785 UTF-16 canonical JSON, salted commitments, and Ed25519 bundle verifier
+- `internal/interop/`: JSON Schema validators, `/v1/pog` exporter, and Matrix (`.dm`) parity bridge
+- `internal/format/`, `internal/lsp/`, `internal/project/`: Code formatter, stdio LSP, and manifest/lockfile loader
+- `std/`: Embedded standard library (`core.dyt`, `math.dy`, `collections.dy`, `text.dy`, `verify.dy`, `selfhost.dy`, `compiler.dy`)
+- `schemas/`: JSON Schemas (`ir.schema.json`, `evidence.schema.json`)
 - `editor/syntaxes/`: TextMate grammar for `.dy`, `.dyt`, `.dyw`, `.dyp`, `.dys`
-- `docs/`: Architecture, language specification, IR specification, ecosystem audit, and ADRs
+- `docs/`: [Language Spec](docs/language-spec.md), [Core IR Spec](docs/ir-spec.md), [Architecture](docs/architecture.md), and ADRs
 - `examples/`: Runnable `hello`, `research-agent`, and `wasm-math` workspaces
+
+## Verification
+
+```bash
+gofmt -l .
+go vet ./...
+go test -count=1 ./...
+go run ./cmd/dyadic test std
+go run ./cmd/dyadic test examples/hello
+go run ./cmd/dyadic test examples/research-agent
+go run ./cmd/dyadic test examples/wasm-math
+go run ./cmd/dyadic fmt --check examples std
+```
+
+## Contributing and Security
+
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines and architectural invariants.
+- See [SECURITY.md](SECURITY.md) for private vulnerability reporting and security boundaries.

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test-and-examples:
     runs-on: ubuntu-latest
@@ -21,17 +24,26 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: Vet
         run: go vet ./...
+      - name: Verify cross-platform compilation
+        run: |
+          GOOS=linux GOARCH=amd64 go build ./...
+          GOOS=linux GOARCH=arm64 go build ./...
+          GOOS=darwin GOARCH=amd64 go build ./...
+          GOOS=darwin GOARCH=arm64 go build ./...
+          GOOS=windows GOARCH=amd64 go build ./...
       - name: Run test suite with race detector
         run: go test -race -count=1 -v ./...
       - name: Build CLI and verify stdlib and examples
         run: |
           go build -o dyadic ./cmd/dyadic
+          ./dyadic check std/compiler.dy
           ./dyadic test std
           ./dyadic test examples/hello
           ./dyadic test examples/research-agent
           ./dyadic test examples/wasm-math
           ./dyadic fmt --check examples std
           ./dyadic build std/math.dy --target wasm -o /tmp/std_math.wasm
+          ./dyadic build std/math.dy --target vm -o /tmp/std_math.dybc
           ./dyadic check examples/hello
           ./dyadic build examples/hello -o /tmp/hello.dyc
           ./dyadic run /tmp/hello.dyc --bundle /tmp/hello.bundle.json
