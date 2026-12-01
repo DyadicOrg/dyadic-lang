@@ -27,6 +27,11 @@ type wasmLocal struct {
 	Type byte
 }
 
+type wasmLoopFrame struct {
+	BreakDepth    int
+	ContinueDepth int
+}
+
 type wasmFunc struct {
 	IR            ir.IRFunction
 	Index         uint32
@@ -39,6 +44,8 @@ type wasmFunc struct {
 	FnByName      map[string]ir.IRFunction
 	StrConcatIdx  uint32
 	StrEqIdx      uint32
+	BlockDepth    int
+	Loops         []wasmLoopFrame
 }
 
 type internedStr struct {
@@ -327,6 +334,18 @@ func stmtWasmSupported(st ir.IRStmt) bool {
 			return true
 		}
 		return exprWasmSupported(*st.Expr)
+	case "break", "continue":
+		return true
+	case "while":
+		if st.Expr == nil || !exprWasmSupported(*st.Expr) {
+			return false
+		}
+		for _, bst := range st.Body {
+			if !stmtWasmSupported(bst) {
+				return false
+			}
+		}
+		return true
 	case "for":
 		if st.Expr == nil {
 			return false
@@ -413,6 +432,13 @@ func allCallsAvailable(stmts []ir.IRStmt, eligible map[string]ir.IRFunction) boo
 						return false
 					}
 				}
+			}
+			if !allCallsAvailable(st.Body, eligible) {
+				return false
+			}
+		case "while":
+			if st.Expr != nil && !exprCallsAvailable(*st.Expr, eligible) {
+				return false
 			}
 			if !allCallsAvailable(st.Body, eligible) {
 				return false
@@ -657,6 +683,34 @@ func emitStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt, keepValue bool) er
 		}
 		return nil
 
+	case "while":
+		if err := emitWhileStmt(code, wf, st); err != nil {
+			return err
+		}
+		if keepValue {
+			code.WriteByte(0x42)
+			writeSLEB128(code, 0)
+		}
+		return nil
+
+	case "break":
+		if len(wf.Loops) == 0 {
+			return errors.New("break outside of loop in wasm")
+		}
+		target := wf.Loops[len(wf.Loops)-1].BreakDepth
+		code.WriteByte(0x0C) // br
+		writeULEB128(code, uint64(wf.BlockDepth-target))
+		return nil
+
+	case "continue":
+		if len(wf.Loops) == 0 {
+			return errors.New("continue outside of loop in wasm")
+		}
+		target := wf.Loops[len(wf.Loops)-1].ContinueDepth
+		code.WriteByte(0x0C) // br
+		writeULEB128(code, uint64(wf.BlockDepth-target))
+		return nil
+
 	case "return":
 		if st.Expr != nil {
 			if err := emitExpr(code, wf, *st.Expr); err != nil {
@@ -701,7 +755,7 @@ func emitForStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt) error {
 		return errors.New("for loop missing iterable expression")
 	}
 
-	// Literal list loops can unroll cleanly with indexed iteration variable binding.
+	// Literal list loops unroll cleanly with outer $break and per-item $cont blocks.
 	if st.Expr.Kind == "list" {
 		elemKind := "i64"
 		if len(st.Expr.Args) > 0 {
@@ -712,6 +766,10 @@ func emitForStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt) error {
 		if st.IndexName != "" {
 			idxSlot = wf.ensureLocal(st.IndexName, "i64")
 		}
+		wf.BlockDepth++
+		code.WriteByte(0x02) // block $break
+		code.WriteByte(0x40)
+		breakDepth := wf.BlockDepth
 		for i, item := range st.Expr.Args {
 			if err := emitExpr(code, wf, item); err != nil {
 				return err
@@ -724,12 +782,22 @@ func emitForStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt) error {
 				code.WriteByte(0x21)
 				writeULEB128(code, uint64(idxSlot))
 			}
+			wf.BlockDepth++
+			code.WriteByte(0x02) // block $cont
+			code.WriteByte(0x40)
+			contDepth := wf.BlockDepth
+			wf.Loops = append(wf.Loops, wasmLoopFrame{BreakDepth: breakDepth, ContinueDepth: contDepth})
 			for _, bst := range st.Body {
 				if err := emitStmt(code, wf, bst, false); err != nil {
 					return err
 				}
 			}
+			wf.Loops = wf.Loops[:len(wf.Loops)-1]
+			code.WriteByte(0x0B) // end $cont
+			wf.BlockDepth--
 		}
+		code.WriteByte(0x0B) // end $break
+		wf.BlockDepth--
 		return nil
 	}
 
@@ -774,10 +842,15 @@ func emitForStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt) error {
 		idxSlot = wf.ensureLocal(st.IndexName, "i64")
 	}
 
-	code.WriteByte(0x02) // block (void)
+	wf.BlockDepth++
+	code.WriteByte(0x02) // block $break (void)
 	code.WriteByte(0x40)
-	code.WriteByte(0x03) // loop (void)
+	breakDepth := wf.BlockDepth
+
+	wf.BlockDepth++
+	code.WriteByte(0x03) // loop $top (void)
 	code.WriteByte(0x40)
+	topDepth := wf.BlockDepth
 
 	// Exit loop when cur >= end
 	code.WriteByte(0x20)
@@ -785,8 +858,8 @@ func emitForStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt) error {
 	code.WriteByte(0x20)
 	writeULEB128(code, uint64(endSlot))
 	code.WriteByte(0x59) // i64.ge_s
-	code.WriteByte(0x0D) // br_if 1 (break block)
-	writeULEB128(code, 1)
+	code.WriteByte(0x0D) // br_if $break
+	writeULEB128(code, uint64(wf.BlockDepth-breakDepth))
 
 	// Bind iteration value and optional index
 	code.WriteByte(0x20)
@@ -804,11 +877,19 @@ func emitForStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt) error {
 		writeULEB128(code, uint64(idxSlot))
 	}
 
+	wf.BlockDepth++
+	code.WriteByte(0x02) // block $cont (so continue skips to cur += 1)
+	code.WriteByte(0x40)
+	contDepth := wf.BlockDepth
+	wf.Loops = append(wf.Loops, wasmLoopFrame{BreakDepth: breakDepth, ContinueDepth: contDepth})
 	for _, bst := range st.Body {
 		if err := emitStmt(code, wf, bst, false); err != nil {
 			return err
 		}
 	}
+	wf.Loops = wf.Loops[:len(wf.Loops)-1]
+	code.WriteByte(0x0B) // end $cont
+	wf.BlockDepth--
 
 	// Increment cur += 1 and continue loop
 	code.WriteByte(0x20)
@@ -818,11 +899,53 @@ func emitForStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt) error {
 	code.WriteByte(0x7C) // i64.add
 	code.WriteByte(0x21)
 	writeULEB128(code, uint64(curSlot))
-	code.WriteByte(0x0C) // br 0
-	writeULEB128(code, 0)
+	code.WriteByte(0x0C) // br $top
+	writeULEB128(code, uint64(wf.BlockDepth-topDepth))
 
 	code.WriteByte(0x0B) // end loop
+	wf.BlockDepth--
 	code.WriteByte(0x0B) // end block
+	wf.BlockDepth--
+	return nil
+}
+
+func emitWhileStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt) error {
+	if st.Expr == nil {
+		return errors.New("while loop missing condition")
+	}
+	wf.BlockDepth++
+	code.WriteByte(0x02) // block $break
+	code.WriteByte(0x40)
+	breakDepth := wf.BlockDepth
+
+	wf.BlockDepth++
+	code.WriteByte(0x03) // loop $continue
+	code.WriteByte(0x40)
+	contDepth := wf.BlockDepth
+
+	if err := emitExpr(code, wf, *st.Expr); err != nil {
+		return err
+	}
+	code.WriteByte(0x42) // exit loop when cond == 0
+	writeSLEB128(code, 0)
+	code.WriteByte(0x51) // i64.eq
+	code.WriteByte(0x0D)
+	writeULEB128(code, uint64(wf.BlockDepth-breakDepth))
+
+	wf.Loops = append(wf.Loops, wasmLoopFrame{BreakDepth: breakDepth, ContinueDepth: contDepth})
+	for _, bst := range st.Body {
+		if err := emitStmt(code, wf, bst, false); err != nil {
+			return err
+		}
+	}
+	wf.Loops = wf.Loops[:len(wf.Loops)-1]
+
+	code.WriteByte(0x0C) // br $continue
+	writeULEB128(code, uint64(wf.BlockDepth-contDepth))
+	code.WriteByte(0x0B) // end loop
+	wf.BlockDepth--
+	code.WriteByte(0x0B) // end block
+	wf.BlockDepth--
 	return nil
 }
 
@@ -1090,6 +1213,7 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 		if resKind == "f64" {
 			resType = wasmTypeF64
 		}
+		wf.BlockDepth++
 		code.WriteByte(0x04) // if
 		code.WriteByte(resType)
 		for i, st := range expr.Then {
@@ -1113,6 +1237,7 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 			}
 		}
 		code.WriteByte(0x0B) // end
+		wf.BlockDepth--
 		return nil
 
 	default:

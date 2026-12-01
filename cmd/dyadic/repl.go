@@ -14,6 +14,7 @@ import (
 
 	"github.com/DyadicOrg/dyadic-lang/internal/ast"
 	"github.com/DyadicOrg/dyadic-lang/internal/ir"
+	"github.com/DyadicOrg/dyadic-lang/internal/lexer"
 	"github.com/DyadicOrg/dyadic-lang/internal/parser"
 	"github.com/DyadicOrg/dyadic-lang/internal/project"
 	"github.com/DyadicOrg/dyadic-lang/internal/runtime"
@@ -143,7 +144,7 @@ func (s *replSession) handleCommand(cmd string) bool {
 			fmt.Fprintln(s.errOut, "usage: :type <expr>")
 			return false
 		}
-		prog, _, evalFn, err := s.buildSession(arg, false)
+		prog, _, evalFn, err := s.buildSession(arg)
 		if err != nil {
 			fmt.Fprintln(s.errOut, err.Error())
 			return false
@@ -159,7 +160,7 @@ func (s *replSession) handleCommand(cmd string) bool {
 		fmt.Fprintln(s.out, "Any")
 		return false
 	case ":ir":
-		_, mod, _, err := s.buildSession(arg, false)
+		_, mod, _, err := s.buildSession(arg)
 		if err != nil {
 			fmt.Fprintln(s.errOut, err.Error())
 			return false
@@ -172,7 +173,7 @@ func (s *replSession) handleCommand(cmd string) bool {
 		fmt.Fprintln(s.out, string(raw))
 		return false
 	case ":bc":
-		_, mod, _, err := s.buildSession(arg, false)
+		_, mod, _, err := s.buildSession(arg)
 		if err != nil {
 			fmt.Fprintln(s.errOut, err.Error())
 			return false
@@ -196,20 +197,20 @@ func (s *replSession) evalChunk(chunk string) {
 		return
 	}
 
-	if strings.HasPrefix(trimmed, "import ") {
+	if impMod, ok := detectImportStmt(trimmed); ok {
 		s.imports = append(s.imports, trimmed)
-		if _, _, _, err := s.buildSession("", false); err != nil {
+		if _, _, _, err := s.buildSession(""); err != nil {
 			s.imports = s.imports[:len(s.imports)-1]
 			fmt.Fprintln(s.errOut, err.Error())
 			return
 		}
-		fmt.Fprintf(s.out, "imported %s\n", strings.TrimSpace(strings.TrimPrefix(trimmed, "import ")))
+		fmt.Fprintf(s.out, "imported %s\n", impMod)
 		return
 	}
 
-	if isTopLevelDecl(trimmed) {
+	if detectTopLevelDecl(trimmed) {
 		s.decls = append(s.decls, chunk)
-		if _, _, _, err := s.buildSession("", false); err != nil {
+		if _, _, _, err := s.buildSession(""); err != nil {
 			s.decls = s.decls[:len(s.decls)-1]
 			fmt.Fprintln(s.errOut, err.Error())
 			return
@@ -218,9 +219,9 @@ func (s *replSession) evalChunk(chunk string) {
 		return
 	}
 
-	if name, ok := isBindingStmt(trimmed); ok {
+	if name, ok := detectBindingStmt(trimmed); ok {
 		s.stmts = append(s.stmts, trimmed)
-		_, mod, _, err := s.buildSession(name, true)
+		_, mod, _, err := s.buildSession(name)
 		if err != nil {
 			s.stmts = s.stmts[:len(s.stmts)-1]
 			fmt.Fprintln(s.errOut, err.Error())
@@ -236,7 +237,7 @@ func (s *replSession) evalChunk(chunk string) {
 		return
 	}
 
-	_, mod, _, err := s.buildSession(trimmed, true)
+	_, mod, _, err := s.buildSession(trimmed)
 	if err != nil {
 		fmt.Fprintln(s.errOut, err.Error())
 		return
@@ -260,9 +261,9 @@ func (s *replSession) runEval(mod *ir.IRModule) (*runtime.ExecutionResult, error
 	})
 }
 
-func (s *replSession) buildSession(evalExpr string, effectfulHint bool) (*types.Program, *ir.IRModule, *ast.FuncDecl, error) {
-	capNames := s.collectCapNames()
-	needEffect := effectfulHint || len(capNames) > 0 || looksEffectful(s.stmts, evalExpr)
+func (s *replSession) buildSession(evalExpr string) (*types.Program, *ir.IRModule, *ast.FuncDecl, error) {
+	capNames, effectFuncs := s.collectDeclaredCapsAndEffects()
+	needEffect := astNeedsWorkflow(s.stmts, evalExpr, effectFuncs)
 
 	var src strings.Builder
 	src.WriteString("module repl.session\n\n")
@@ -327,18 +328,38 @@ func (s *replSession) buildSession(evalExpr string, effectfulHint bool) (*types.
 	return prog, mod, evalFn, nil
 }
 
-func (s *replSession) collectCapNames() []string {
-	var parsedCaps []string
+func (s *replSession) collectDeclaredCapsAndEffects() ([]string, map[string]bool) {
+	effectFuncs := make(map[string]bool)
+	capSet := make(map[string]bool)
+	if len(s.decls) == 0 {
+		return nil, effectFuncs
+	}
+	var src strings.Builder
+	src.WriteString("module repl.decls\n\n")
 	for _, d := range s.decls {
-		fields := strings.Fields(strings.TrimSpace(d))
-		if len(fields) >= 2 && fields[0] == "cap" {
-			parsedCaps = append(parsedCaps, strings.TrimSuffix(fields[1], "{"))
-		} else if len(fields) >= 3 && fields[0] == "pub" && fields[1] == "cap" {
-			parsedCaps = append(parsedCaps, strings.TrimSuffix(fields[2], "{"))
+		src.WriteString(d)
+		src.WriteString("\n\n")
+	}
+	mf, err := parser.ParseFile("repl_decls.dy", project.KindSource, src.String())
+	if err != nil || mf == nil {
+		return nil, effectFuncs
+	}
+	for _, decl := range mf.Decls {
+		switch d := decl.(type) {
+		case *ast.CapDecl:
+			capSet[d.Name] = true
+		case *ast.FuncDecl:
+			if d.Effectful || d.Workflow {
+				effectFuncs[d.Name] = true
+			}
 		}
 	}
-	sort.Strings(parsedCaps)
-	return parsedCaps
+	caps := make([]string, 0, len(capSet))
+	for c := range capSet {
+		caps = append(caps, c)
+	}
+	sort.Strings(caps)
+	return caps, effectFuncs
 }
 
 func appendImportedStd(files []*ast.ModuleFile) []*ast.ModuleFile {
@@ -368,48 +389,202 @@ func appendImportedStd(files []*ast.ModuleFile) []*ast.ModuleFile {
 	return files
 }
 
-func isTopLevelDecl(s string) bool {
-	prefixes := []string{
-		"pub ", "fn ", "fx ", "workflow ", "type ", "enum ",
-		"cap ", "role ", "budget ", "agent ", "policy ", "system ",
+func detectImportStmt(s string) (string, bool) {
+	mf, err := parser.ParseFile("repl_import.dy", project.KindSource, "module repl.probe\n"+s+"\n")
+	if err != nil || mf == nil || len(mf.Imports) != 1 || len(mf.Decls) != 0 {
+		return "", false
 	}
-	for _, p := range prefixes {
-		if strings.HasPrefix(s, p) {
+	return mf.Imports[0].Path, true
+}
+
+func detectTopLevelDecl(s string) bool {
+	toks, err := lexer.Scan("repl_decl.dy", s)
+	if err != nil {
+		return false
+	}
+	for _, t := range toks {
+		if t.Kind == lexer.Comment || t.Kind == lexer.EOF {
+			continue
+		}
+		if t.Kind == lexer.Pub || t.Kind == lexer.Speculatable {
+			continue
+		}
+		switch t.Kind {
+		case lexer.Fn, lexer.Fx, lexer.Workflow, lexer.Type, lexer.Enum, lexer.Cap, lexer.Role, lexer.Budget, lexer.Agent, lexer.System, lexer.Test, lexer.Allow, lexer.Ask, lexer.Deny:
 			return true
+		case lexer.Ident:
+			return t.Lexeme == "policy"
+		default:
+			return false
 		}
 	}
 	return false
 }
 
-func isBindingStmt(s string) (string, bool) {
-	if strings.HasPrefix(s, "let ") {
-		rest := strings.TrimSpace(strings.TrimPrefix(s, "let "))
-		for i, r := range rest {
-			if r == ':' || r == '=' || r == ' ' || r == '\t' {
-				return rest[:i], i > 0
-			}
+func detectBindingStmt(s string) (string, bool) {
+	probe := "module repl.probe\nworkflow __probe() {\n" + s + "\n}\n"
+	mf, err := parser.ParseFile("repl_probe.dy", project.KindSource, probe)
+	if err != nil || mf == nil || len(mf.Decls) != 1 {
+		return "", false
+	}
+	fn, ok := mf.Decls[0].(*ast.FuncDecl)
+	if !ok || len(fn.Body) != 1 {
+		return "", false
+	}
+	switch st := fn.Body[0].(type) {
+	case *ast.LetStmt:
+		return st.Name, st.Name != ""
+	case *ast.AssignStmt:
+		return st.Name, st.Name != ""
+	case *ast.IndexAssignStmt:
+		if id, ok := st.Target.(*ast.IdentExpr); ok {
+			return id.Name, id.Name != ""
 		}
 		return "", false
-	}
-	eq := strings.IndexByte(s, '=')
-	if eq <= 0 {
+	default:
 		return "", false
 	}
-	if eq+1 < len(s) && (s[eq+1] == '=' || s[eq+1] == '>') {
-		return "", false
-	}
-	lhs := strings.TrimSpace(s[:eq])
-	if lhs == "" || strings.ContainsAny(lhs, " \t.!<>+-*/%()[]{}") {
-		return "", false
-	}
-	return lhs, true
 }
 
-func looksEffectful(stmts []string, expr string) bool {
-	joined := strings.Join(stmts, "\n") + "\n" + expr
-	for _, kw := range []string{"io.", "fs.", "workspace.", "net.", "memory.", "shell.", "agent.run", "require approval"} {
-		if strings.Contains(joined, kw) {
+func astNeedsWorkflow(stmts []string, evalExpr string, effectFuncs map[string]bool) bool {
+	var body strings.Builder
+	body.WriteString("module repl.probe\nworkflow __probe() -> Any {\n")
+	for _, st := range stmts {
+		body.WriteString("  ")
+		body.WriteString(st)
+		body.WriteByte('\n')
+	}
+	if evalExpr != "" {
+		body.WriteString("  ")
+		body.WriteString(evalExpr)
+		body.WriteByte('\n')
+	}
+	body.WriteString("}\n")
+	mf, err := parser.ParseFile("repl_probe.dy", project.KindSource, body.String())
+	if err != nil || mf == nil || len(mf.Decls) != 1 {
+		return false
+	}
+	fn, ok := mf.Decls[0].(*ast.FuncDecl)
+	if !ok {
+		return false
+	}
+	return stmtsContainWorkflowEffect(fn.Body, effectFuncs)
+}
+
+func stmtsContainWorkflowEffect(stmts []ast.Stmt, effectFuncs map[string]bool) bool {
+	for _, raw := range stmts {
+		switch st := raw.(type) {
+		case *ast.RequireApprovalStmt:
 			return true
+		case *ast.LetStmt:
+			if exprContainsWorkflowEffect(st.Value, effectFuncs) {
+				return true
+			}
+		case *ast.AssignStmt:
+			if exprContainsWorkflowEffect(st.Value, effectFuncs) {
+				return true
+			}
+		case *ast.IndexAssignStmt:
+			if exprContainsWorkflowEffect(st.Target, effectFuncs) ||
+				exprContainsWorkflowEffect(st.Index, effectFuncs) ||
+				exprContainsWorkflowEffect(st.Value, effectFuncs) {
+				return true
+			}
+		case *ast.ForStmt:
+			if exprContainsWorkflowEffect(st.Iterable, effectFuncs) || stmtsContainWorkflowEffect(st.Body, effectFuncs) {
+				return true
+			}
+		case *ast.WhileStmt:
+			if exprContainsWorkflowEffect(st.Cond, effectFuncs) || stmtsContainWorkflowEffect(st.Body, effectFuncs) {
+				return true
+			}
+		case *ast.ReturnStmt:
+			if exprContainsWorkflowEffect(st.Value, effectFuncs) {
+				return true
+			}
+		case *ast.ExprStmt:
+			if exprContainsWorkflowEffect(st.Expr, effectFuncs) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func exprContainsWorkflowEffect(raw ast.Expr, effectFuncs map[string]bool) bool {
+	if raw == nil {
+		return false
+	}
+	switch e := raw.(type) {
+	case *ast.VerifyExpr:
+		return true
+	case *ast.CallExpr:
+		if id, ok := e.Callee.(*ast.IdentExpr); ok {
+			if effectFuncs[id.Name] {
+				return true
+			}
+		} else if fe, ok := e.Callee.(*ast.FieldExpr); ok {
+			if recv, ok := fe.Target.(*ast.IdentExpr); ok {
+				switch recv.Name {
+				case "io", "fs", "workspace", "net", "memory", "shell":
+					return true
+				case "agent":
+					if fe.Field == "run" {
+						return true
+					}
+				}
+			}
+		}
+		if exprContainsWorkflowEffect(e.Callee, effectFuncs) {
+			return true
+		}
+		for _, a := range e.Args {
+			if exprContainsWorkflowEffect(a, effectFuncs) {
+				return true
+			}
+		}
+	case *ast.ListExpr:
+		for _, it := range e.Items {
+			if exprContainsWorkflowEffect(it, effectFuncs) {
+				return true
+			}
+		}
+	case *ast.MapExpr:
+		for _, ent := range e.Entries {
+			if exprContainsWorkflowEffect(ent.Key, effectFuncs) || exprContainsWorkflowEffect(ent.Value, effectFuncs) {
+				return true
+			}
+		}
+	case *ast.StructExpr:
+		for _, f := range e.Fields {
+			if exprContainsWorkflowEffect(f.Value, effectFuncs) {
+				return true
+			}
+		}
+	case *ast.LambdaExpr:
+		return stmtsContainWorkflowEffect(e.Body, effectFuncs)
+	case *ast.UnaryExpr:
+		return exprContainsWorkflowEffect(e.Expr, effectFuncs)
+	case *ast.BinaryExpr:
+		return exprContainsWorkflowEffect(e.Left, effectFuncs) || exprContainsWorkflowEffect(e.Right, effectFuncs)
+	case *ast.FieldExpr:
+		return exprContainsWorkflowEffect(e.Target, effectFuncs)
+	case *ast.IndexExpr:
+		return exprContainsWorkflowEffect(e.Target, effectFuncs) || exprContainsWorkflowEffect(e.Index, effectFuncs)
+	case *ast.TryExpr:
+		return exprContainsWorkflowEffect(e.Target, effectFuncs)
+	case *ast.IfExpr:
+		return exprContainsWorkflowEffect(e.Cond, effectFuncs) ||
+			stmtsContainWorkflowEffect(e.Then, effectFuncs) ||
+			stmtsContainWorkflowEffect(e.Else, effectFuncs)
+	case *ast.MatchExpr:
+		if exprContainsWorkflowEffect(e.Subject, effectFuncs) {
+			return true
+		}
+		for _, arm := range e.Arms {
+			if exprContainsWorkflowEffect(arm.Body, effectFuncs) || stmtsContainWorkflowEffect(arm.Stmts, effectFuncs) {
+				return true
+			}
 		}
 	}
 	return false
@@ -419,8 +594,15 @@ func delimiterDepth(s string) int {
 	depth := 0
 	inStr := false
 	escaped := false
+	inLineComment := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
+		if inLineComment {
+			if c == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
 		if inStr {
 			if escaped {
 				escaped = false
@@ -429,6 +611,11 @@ func delimiterDepth(s string) int {
 			} else if c == '"' {
 				inStr = false
 			}
+			continue
+		}
+		if c == '/' && i+1 < len(s) && s[i+1] == '/' {
+			inLineComment = true
+			i++
 			continue
 		}
 		switch c {

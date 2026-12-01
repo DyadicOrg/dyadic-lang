@@ -74,6 +74,26 @@ func ExportPOG(mod *ir.IRModule, graphName string, params map[string]any) (*POGP
 		if n.When != nil {
 			cond = exprToPOGValue(*n.When, params)
 		}
+		var meta map[string]any
+		if n.Op == "loop" || len(n.LoopInit) > 0 || len(n.LoopOut) > 0 || len(n.Body) > 0 || n.TaintedOutput {
+			meta = map[string]any{}
+			if len(n.LoopInit) > 0 {
+				initProj := make(map[string]any, len(n.LoopInit))
+				for k, v := range n.LoopInit {
+					initProj[k] = exprToPOGValue(v, params)
+				}
+				meta["loop_init"] = initProj
+			}
+			if len(n.LoopOut) > 0 {
+				meta["loop_out"] = append([]string(nil), n.LoopOut...)
+			}
+			if len(n.Body) > 0 {
+				meta["body"] = stmtsToPOG(n.Body, params)
+			}
+			if n.TaintedOutput {
+				meta["tainted_output"] = true
+			}
+		}
 		nodes = append(nodes, POGNode{
 			ID:               n.ID,
 			Op:               n.Op,
@@ -90,6 +110,7 @@ func ExportPOG(mod *ir.IRModule, graphName string, params map[string]any) (*POGP
 			TimeoutMS:        n.TimeoutMS,
 			OnFailure:        n.OnFailure,
 			ContentHash:      n.ContentHash,
+			Meta:             meta,
 		})
 	}
 
@@ -127,6 +148,9 @@ func exprToPOGValue(e ir.IRExpr, params map[string]any) any {
 		if e.Future.Field != "" {
 			m["field"] = e.Future.Field
 		}
+		if e.Future.Index != nil {
+			m["index"] = *e.Future.Index
+		}
 		return m
 	case "list":
 		items := make([]any, len(e.Args))
@@ -134,22 +158,68 @@ func exprToPOGValue(e ir.IRExpr, params map[string]any) any {
 			items[i] = exprToPOGValue(a, params)
 		}
 		return items
+	case "map":
+		entries := make([]any, len(e.Entries))
+		for i, ent := range e.Entries {
+			entries[i] = map[string]any{
+				"key":   exprToPOGValue(ent.Key, params),
+				"value": exprToPOGValue(ent.Value, params),
+			}
+		}
+		return map[string]any{"$map": entries}
 	case "struct":
 		m := map[string]any{"_type": e.Name}
 		for _, f := range e.Fields {
 			m[f.Name] = exprToPOGValue(f.Value, params)
 		}
 		return m
+	case "enum_unit":
+		return map[string]any{"$enum_unit": e.Name}
+	case "lambda":
+		ps := make([]string, len(e.Params))
+		for i, p := range e.Params {
+			if p.Type != "" {
+				ps[i] = p.Name + ": " + p.Type
+			} else {
+				ps[i] = p.Name
+			}
+		}
+		return map[string]any{
+			"$lambda": ps,
+			"body":    stmtsToPOG(e.Then, params),
+		}
 	case "binary":
+		if len(e.Args) < 2 {
+			return map[string]any{"$op": e.Name}
+		}
 		return map[string]any{
 			"$op":   e.Name,
 			"left":  exprToPOGValue(e.Args[0], params),
 			"right": exprToPOGValue(e.Args[1], params),
 		}
 	case "unary":
+		if len(e.Args) < 1 {
+			return map[string]any{"$op": e.Name}
+		}
 		return map[string]any{
 			"$op": e.Name,
 			"arg": exprToPOGValue(e.Args[0], params),
+		}
+	case "field":
+		if len(e.Args) < 1 {
+			return map[string]any{"$field": e.Name}
+		}
+		return map[string]any{
+			"$field": e.Name,
+			"target": exprToPOGValue(e.Args[0], params),
+		}
+	case "index":
+		if len(e.Args) < 2 {
+			return map[string]any{"$index": nil}
+		}
+		return map[string]any{
+			"$index": exprToPOGValue(e.Args[1], params),
+			"target": exprToPOGValue(e.Args[0], params),
 		}
 	case "call":
 		args := make([]any, len(e.Args))
@@ -161,12 +231,99 @@ func exprToPOGValue(e ir.IRExpr, params map[string]any) any {
 			"args":  args,
 		}
 	case "verify":
+		if len(e.Args) < 1 {
+			return map[string]any{"$verify": nil}
+		}
 		return map[string]any{
 			"$verify": exprToPOGValue(e.Args[0], params),
+		}
+	case "try":
+		if len(e.Args) < 1 {
+			return map[string]any{"$try": nil}
+		}
+		return map[string]any{
+			"$try": exprToPOGValue(e.Args[0], params),
+		}
+	case "if":
+		var condVal any
+		if e.Cond != nil {
+			condVal = exprToPOGValue(*e.Cond, params)
+		}
+		return map[string]any{
+			"$if":  condVal,
+			"then": stmtsToPOG(e.Then, params),
+			"else": stmtsToPOG(e.Else, params),
+		}
+	case "match":
+		var targetVal any
+		if len(e.Args) > 0 {
+			targetVal = exprToPOGValue(e.Args[0], params)
+		}
+		arms := make([]any, len(e.Arms))
+		for i, arm := range e.Arms {
+			am := map[string]any{
+				"pattern": arm.Pattern,
+			}
+			if arm.EnumName != "" {
+				am["enum_name"] = arm.EnumName
+			}
+			if arm.Bind != "" {
+				am["bind"] = arm.Bind
+			}
+			if len(arm.Binds) > 0 {
+				am["binds"] = append([]string(nil), arm.Binds...)
+			}
+			if len(arm.Stmts) > 0 {
+				am["stmts"] = stmtsToPOG(arm.Stmts, params)
+			} else if arm.Body.Kind != "" {
+				am["body"] = exprToPOGValue(arm.Body, params)
+			}
+			arms[i] = am
+		}
+		return map[string]any{
+			"$match": targetVal,
+			"arms":   arms,
 		}
 	default:
 		return map[string]any{"$expr": e.Kind}
 	}
+}
+
+func stmtsToPOG(stmts []ir.IRStmt, params map[string]any) []map[string]any {
+	if len(stmts) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(stmts))
+	for _, st := range stmts {
+		m := map[string]any{"kind": st.Kind}
+		if st.Name != "" {
+			m["name"] = st.Name
+		}
+		if st.IndexName != "" {
+			m["index_name"] = st.IndexName
+		}
+		if len(st.Args) > 0 {
+			args := make([]any, len(st.Args))
+			for i, a := range st.Args {
+				args[i] = exprToPOGValue(a, params)
+			}
+			m["args"] = args
+		}
+		if st.Expr != nil {
+			m["expr"] = exprToPOGValue(*st.Expr, params)
+		}
+		if len(st.Body) > 0 {
+			m["body"] = stmtsToPOG(st.Body, params)
+		}
+		if st.Reason != "" {
+			m["reason"] = st.Reason
+		}
+		if st.Target != "" {
+			m["target"] = st.Target
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // CheckMatrixSubset reports which declarations in mod fit the deterministic pure Matrix (.dm) subset
@@ -180,23 +337,94 @@ func CheckMatrixSubset(mod *ir.IRModule) (pure []string, rejected []string) {
 			rejected = append(rejected, fmt.Sprintf("%s: requires effect/workflow runtime (exceeds pure Matrix subset)", fn.Name))
 			continue
 		}
-		ok := true
-		for _, st := range fn.Body {
-			if st.Kind == "require_approval" {
-				rejected = append(rejected, fmt.Sprintf("%s: approval gates require workflow runtime", fn.Name))
-				ok = false
-				break
-			}
-			if st.Expr != nil && strings.Contains(st.Expr.Kind, "match") {
-				// Pure Matrix supports structural branching via if/else cleanly; note match lowering here.
-				continue
-			}
+		if reason := checkMatrixStmtsReason(fn.Body); reason != "" {
+			rejected = append(rejected, fmt.Sprintf("%s: %s", fn.Name, reason))
+			continue
 		}
-		if ok {
-			pure = append(pure, fn.Name)
-		}
+		pure = append(pure, fn.Name)
 	}
 	return pure, rejected
+}
+
+func checkMatrixStmtsReason(stmts []ir.IRStmt) string {
+	for _, st := range stmts {
+		switch st.Kind {
+		case "require_approval":
+			return "approval gates require workflow runtime"
+		case "assign", "index_assign":
+			return fmt.Sprintf("imperative state mutation (%s) exceeds pure immutable Matrix subset", st.Kind)
+		case "while", "break", "continue":
+			return fmt.Sprintf("unbounded loop control (%s) exceeds deterministic bounded Matrix subset", st.Kind)
+		}
+		for _, a := range st.Args {
+			if r := checkMatrixExprReason(&a); r != "" {
+				return r
+			}
+		}
+		if st.Expr != nil {
+			if r := checkMatrixExprReason(st.Expr); r != "" {
+				return r
+			}
+		}
+		if r := checkMatrixStmtsReason(st.Body); r != "" {
+			return r
+		}
+	}
+	return ""
+}
+
+func checkMatrixExprReason(e *ir.IRExpr) string {
+	if e == nil {
+		return ""
+	}
+	switch e.Kind {
+	case "future", "verify":
+		return fmt.Sprintf("workflow runtime expression (%s) exceeds pure Matrix subset", e.Kind)
+	case "lambda":
+		if r := checkMatrixStmtsReason(e.Then); r != "" {
+			return r
+		}
+	case "if":
+		if r := checkMatrixExprReason(e.Cond); r != "" {
+			return r
+		}
+		if r := checkMatrixStmtsReason(e.Then); r != "" {
+			return r
+		}
+		if r := checkMatrixStmtsReason(e.Else); r != "" {
+			return r
+		}
+	case "match":
+		for _, arm := range e.Arms {
+			if r := checkMatrixStmtsReason(arm.Stmts); r != "" {
+				return r
+			}
+			if arm.Body.Kind != "" {
+				if r := checkMatrixExprReason(&arm.Body); r != "" {
+					return r
+				}
+			}
+		}
+	}
+	for i := range e.Args {
+		if r := checkMatrixExprReason(&e.Args[i]); r != "" {
+			return r
+		}
+	}
+	for i := range e.Entries {
+		if r := checkMatrixExprReason(&e.Entries[i].Key); r != "" {
+			return r
+		}
+		if r := checkMatrixExprReason(&e.Entries[i].Value); r != "" {
+			return r
+		}
+	}
+	for i := range e.Fields {
+		if r := checkMatrixExprReason(&e.Fields[i].Value); r != "" {
+			return r
+		}
+	}
+	return ""
 }
 
 // SubmitPOG posts a compiled /v1/pog execution plan to a Dyadic Server endpoint.

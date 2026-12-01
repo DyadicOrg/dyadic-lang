@@ -409,3 +409,104 @@ workflow step() -> Str with [WebRead] {
 		t.Fatalf("expected new idempotency key to re-execute cleanly, calls=%d out=%v", calls, third.Output)
 	}
 }
+
+func TestWorkflowLoopStateFsAndShellAllowlist(t *testing.T) {
+	sandbox := t.TempDir()
+	src := `module demo.loopshell
+
+cap Disk {
+  effect fs.write
+  paths ["data/**"]
+  risk mutate
+}
+
+cap DiskRead {
+  effect fs.read
+  paths ["**"]
+  risk read
+}
+
+cap Shell {
+  effect shell.exec
+  commands ["go version"]
+  risk danger
+}
+
+workflow loop_state() -> Int {
+  let total = 0
+  let i = 0
+  while i < 6 {
+    i += 1
+    if i == 3 {
+      continue
+    }
+    if i == 5 {
+      break
+    }
+    total += i
+  }
+  for x in [10, 20] {
+    total += x
+  }
+  return total
+}
+
+workflow disk_ops() -> Int with [Disk, DiskRead] {
+  let before = fs.exists("data/a.txt")
+  fs.write("data/a.txt", "hello")
+  let after = fs.exists("data/a.txt")
+  let entries = fs.list("data")
+  if !before && after && len(entries) == 1 {
+    len(entries)
+  } else {
+    0
+  }
+}
+
+workflow shell_run() -> Str with [Shell] {
+  shell.exec("go version")
+}
+
+workflow shell_blocked() -> Str with [Shell] {
+  shell.exec("git status")
+}
+`
+	mod := compileProgram(t, src)
+
+	loopRes, err := Run(context.Background(), mod, "loop_state", nil, Options{SandboxDir: sandbox})
+	if err != nil {
+		t.Fatalf("loop_state failed: %v", err)
+	}
+	// 1 + 2 + (skip 3) + 4 + (stop at 5) + 10 + 20 = 37
+	if loopRes.Output != int64(37) {
+		t.Fatalf("expected loop_state output 37, got %v (%T)", loopRes.Output, loopRes.Output)
+	}
+
+	diskRes, err := Run(context.Background(), mod, "disk_ops", nil, Options{SandboxDir: sandbox, AutoApprove: true})
+	if err != nil {
+		t.Fatalf("disk_ops failed: %v", err)
+	}
+	if diskRes.Output != int64(1) {
+		t.Fatalf("expected disk_ops output 1, got %v", diskRes.Output)
+	}
+
+	// Shell without AllowShell fails cleanly
+	if _, err := Run(context.Background(), mod, "shell_run", nil, Options{SandboxDir: sandbox, AutoApprove: true}); err == nil || !strings.Contains(err.Error(), "AllowShell") {
+		t.Fatalf("expected AllowShell error, got %v", err)
+	}
+
+	// Shell outside cap.Commands allowlist fails cleanly even when AllowShell is true
+	if _, err := Run(context.Background(), mod, "shell_blocked", nil, Options{SandboxDir: sandbox, AutoApprove: true, AllowShell: true}); err == nil || !strings.Contains(err.Error(), "allowlist") {
+		t.Fatalf("expected command allowlist denial, got %v", err)
+	}
+
+	// Allowed cross-platform command executes when AllowShell + AutoApprove
+	shellRes, err := Run(context.Background(), mod, "shell_run", nil, Options{SandboxDir: sandbox, AutoApprove: true, AllowShell: true})
+	if err != nil {
+		t.Fatalf("shell_run failed: %v", err)
+	}
+	outStr, ok := shellRes.Output.(string)
+	if !ok || !strings.Contains(outStr, "go version") {
+		t.Fatalf("expected go version output, got %v", shellRes.Output)
+	}
+}

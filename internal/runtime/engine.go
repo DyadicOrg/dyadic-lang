@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -138,6 +139,7 @@ type Options struct {
 	IdempotencyKey string
 	Stdout         io.Writer
 	AllowNetwork   bool
+	AllowShell     bool
 	AutoApprove    bool
 	MockResponses  map[string]string
 	ApprovalFunc   ApprovalHandler
@@ -653,7 +655,7 @@ func (s *runSession) executeNode(
 		if n.TimeoutMS > 0 {
 			execCtx, cancel = context.WithTimeout(ctx, time.Duration(n.TimeoutMS)*time.Millisecond)
 		}
-		out, runErr = s.dispatchNodeOp(execCtx, n, args, agentsByID, envSnap, futSnap)
+		out, runErr = s.dispatchNodeOp(execCtx, g, n, args, agentsByID, envSnap, futSnap)
 		if cancel != nil {
 			cancel()
 		}
@@ -720,6 +722,7 @@ func (s *runSession) executeNode(
 
 func (s *runSession) dispatchNodeOp(
 	ctx context.Context,
+	g ir.IRGraph,
 	n ir.IRNode,
 	args []any,
 	agentsByID map[string]ir.IRAgent,
@@ -728,6 +731,9 @@ func (s *runSession) dispatchNodeOp(
 ) (any, error) {
 	switch n.Op {
 	case "const", "pure_call", "branch", "return", "verify_taint":
+		if n.Op == "pure_call" && n.Symbol == "__index_set" && len(args) >= 3 {
+			return cloneAndIndexSet(args[0], args[1], args[2])
+		}
 		if n.Op == "pure_call" && n.Symbol != "" && n.Symbol != "eval" {
 			return callPureOrBuiltin(s.funcsByID, s.enumsByID, n.Symbol, args, 0)
 		}
@@ -735,6 +741,35 @@ func (s *runSession) dispatchNodeOp(
 			return args[0], nil
 		}
 		return nil, nil
+
+	case "loop":
+		loopLocal := cloneMap(env)
+		for k, initExpr := range n.LoopInit {
+			v, err := evalExpr(ctx, s, &g, s.funcsByID, s.enumsByID, initExpr, env, futures, 0)
+			if err != nil {
+				return nil, err
+			}
+			loopLocal[k] = v
+		}
+		resVal, sig, err := execStmts(ctx, s, &g, s.funcsByID, s.enumsByID, n.Body, loopLocal, futures, 0)
+		if err != nil {
+			var ce controlErr
+			if errors.As(err, &ce) && ce.sig == sigReturn {
+				return ce.val, nil
+			}
+			return nil, err
+		}
+		if sig == sigReturn {
+			return resVal, nil
+		}
+		if len(n.LoopOut) > 0 {
+			outState := make(map[string]any, len(n.LoopOut))
+			for _, v := range n.LoopOut {
+				outState[v] = loopLocal[v]
+			}
+			return outState, nil
+		}
+		return resVal, nil
 
 	case "agent_run":
 		ag, ok := agentsByID[n.Symbol]
@@ -794,6 +829,36 @@ func (s *runSession) dispatchHostBuiltin(ctx context.Context, n ir.IRNode, args 
 			return nil, err
 		}
 		return string(b), nil
+
+	case "fs.exists":
+		if len(args) < 1 {
+			return nil, errors.New("fs.exists expects path")
+		}
+		target, err := s.resolveSafePath(capSpec, asString(args[0]))
+		if err != nil {
+			return nil, err
+		}
+		_, stErr := os.Stat(target)
+		return stErr == nil, nil
+
+	case "fs.list":
+		rel := "."
+		if len(args) > 0 && asString(args[0]) != "" {
+			rel = asString(args[0])
+		}
+		target, err := s.resolveSafePath(capSpec, rel)
+		if err != nil {
+			return nil, err
+		}
+		entries, err := os.ReadDir(target)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]any, 0, len(entries))
+		for _, ent := range entries {
+			out = append(out, ent.Name())
+		}
+		return out, nil
 
 	case "fs.write":
 		if len(args) < 2 {
@@ -953,9 +1018,56 @@ func (s *runSession) dispatchHostBuiltin(ctx context.Context, n ir.IRNode, args 
 			map[string]any{"title": "Result for " + q, "url": "https://dyadic.app/docs"},
 		}, nil
 
+	case "shell.exec":
+		if len(args) < 1 {
+			return nil, errors.New("shell.exec expects command")
+		}
+		cmdStr := strings.TrimSpace(asString(args[0]))
+		if err := checkAllowedCommand(capSpec, cmdStr); err != nil {
+			return nil, err
+		}
+		if s.opts.MockResponses != nil {
+			if body, ok := s.opts.MockResponses["shell:"+cmdStr]; ok {
+				return body, nil
+			}
+			if body, ok := s.opts.MockResponses[cmdStr]; ok {
+				return body, nil
+			}
+		}
+		if !s.opts.AllowShell {
+			return nil, fmt.Errorf("shell.exec disabled without AllowShell or mock response (cmd=%q)", cmdStr)
+		}
+		parts := strings.Fields(cmdStr)
+		if len(parts) == 0 {
+			return nil, errors.New("shell.exec requires non-empty command")
+		}
+		cmd := exec.CommandContext(ctx, parts[0], parts[1:]...)
+		cmd.Dir = s.opts.SandboxDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return string(out), fmt.Errorf("shell.exec %q: %w (%s)", cmdStr, err, strings.TrimSpace(string(out)))
+		}
+		return strings.TrimRight(string(out), "\r\n"), nil
+
 	default:
 		return nil, fmt.Errorf("unknown host operation %q", n.Symbol)
 	}
+}
+
+func checkAllowedCommand(capSpec ir.IRCap, cmdStr string) error {
+	if len(capSpec.Commands) == 0 {
+		return nil
+	}
+	for _, prefix := range capSpec.Commands {
+		p := strings.TrimSpace(prefix)
+		if p == "" {
+			continue
+		}
+		if cmdStr == p || strings.HasPrefix(cmdStr, p+" ") {
+			return nil
+		}
+	}
+	return fmt.Errorf("command %q denied by capability %s commands allowlist %v", cmdStr, capSpec.Name, capSpec.Commands)
 }
 
 func (s *runSession) resolveSafePath(capSpec ir.IRCap, relPath string) (string, error) {
@@ -1247,7 +1359,60 @@ func (s *runSession) collectConflicts() []EvidenceConflict {
 	return conflicts
 }
 
+func acceptedEffectsForSymbol(symbol string) ([]string, bool) {
+	switch symbol {
+	case "io.print", "io.println":
+		return []string{"io.write", "io.print", "io"}, true
+	case "net.fetch", "net.search":
+		return []string{"net.read", "net"}, true
+	case "fs.read", "fs.exists", "fs.list", "workspace.read_lines":
+		return []string{"fs.read", "fs"}, true
+	case "fs.write", "workspace.patch":
+		return []string{"fs.write", "fs"}, true
+	case "memory.read", "memory.list":
+		return []string{"memory.read", "memory"}, true
+	case "memory.write":
+		return []string{"memory.write", "memory"}, true
+	case "shell.exec":
+		return []string{"shell.exec", "proc.exec", "danger"}, true
+	default:
+		return nil, false
+	}
+}
+
 func (s *runSession) tryNestedEffectCall(ctx context.Context, g ir.IRGraph, symbol string, args []any, env, futures map[string]any) (any, bool, error) {
+	if symbol == "agent.run" && len(args) >= 1 {
+		agName := asString(args[0])
+		var ag ir.IRAgent
+		found := false
+		for _, a := range g.Agents {
+			if a.Name == agName {
+				ag = a
+				found = true
+				break
+			}
+		}
+		if !found {
+			for _, a := range s.mod.Agents {
+				if a.Name == agName {
+					ag = a
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			return nil, true, fmt.Errorf("agent %q not found", agName)
+		}
+		inputStr := ""
+		if len(args) >= 2 {
+			inputStr = asString(args[1])
+		}
+		nodeID := fmt.Sprintf("nested_agent_%s_%d", ag.Name, s.nestedSeq.Add(1))
+		role := s.rolesByID[ag.Role]
+		out, err := s.runAgentWithRoleRouting(ctx, nodeID, role, ag, inputStr)
+		return out, true, err
+	}
 	if subG, ok := s.graphsBy[symbol]; ok {
 		subParams := make(map[string]any, len(subG.Params))
 		for i, p := range subG.Params {
@@ -1258,21 +1423,8 @@ func (s *runSession) tryNestedEffectCall(ctx context.Context, g ir.IRGraph, symb
 		_, out, _, err := s.executeGraph(ctx, subG, subParams, false)
 		return out, true, err
 	}
-	var accepted []string
-	switch symbol {
-	case "io.print", "io.println":
-		accepted = []string{"io.write", "io.print", "io"}
-	case "net.fetch", "net.search":
-		accepted = []string{"net.read", "net"}
-	case "fs.read", "workspace.read_lines":
-		accepted = []string{"fs.read", "fs"}
-	case "fs.write", "workspace.patch":
-		accepted = []string{"fs.write", "fs"}
-	case "memory.read", "memory.list":
-		accepted = []string{"memory.read", "memory"}
-	case "memory.write":
-		accepted = []string{"memory.write", "memory"}
-	default:
+	accepted, ok := acceptedEffectsForSymbol(symbol)
+	if !ok {
 		return nil, false, nil
 	}
 	var capName string

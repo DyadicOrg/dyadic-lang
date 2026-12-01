@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,11 +47,13 @@ const (
 	OpMakeStruct  OpCode = "MAKE_STRUCT"
 	OpMakeEnum    OpCode = "MAKE_ENUM"
 	OpIndex       OpCode = "INDEX"
+	OpIndexAssign OpCode = "INDEX_SET"
 	OpField       OpCode = "FIELD"
 	OpMakeClosure OpCode = "MAKE_CLOSURE"
 	OpCall        OpCode = "CALL"
 	OpCallValue   OpCode = "CALL_VAL"
 	OpMatchEnum   OpCode = "MATCH_ENUM"
+	OpTryUnwrap   OpCode = "TRY_UNWRAP"
 	OpIterInit    OpCode = "ITER_LEN"
 	OpReturn      OpCode = "RET"
 	OpHalt        OpCode = "HALT"
@@ -132,10 +135,16 @@ type bcCompiler struct {
 
 type bcCompilerModuleAlias = BytecodeModule
 
+type vmLoopPatch struct {
+	breakJumps    []int
+	continueJumps []int
+}
+
 type chunkBuilder struct {
 	parent  *bcCompiler
 	chunk   Chunk
 	slotMap map[string]int
+	loops   []vmLoopPatch
 }
 
 func (c *bcCompiler) addConst(v any) int {
@@ -254,10 +263,18 @@ func (b *chunkBuilder) compileStmt(st ir.IRStmt, keepValue bool) error {
 		b.emit(Instr{Op: OpIndex})
 		b.emit(Instr{Op: OpStore, ArgA: b.allocSlot(st.Name), SArg: st.Name})
 
+		b.loops = append(b.loops, vmLoopPatch{})
 		for _, bst := range st.Body {
 			if err := b.compileStmt(bst, false); err != nil {
 				return err
 			}
+		}
+		lp := b.loops[len(b.loops)-1]
+		b.loops = b.loops[:len(b.loops)-1]
+
+		incrPos := len(b.chunk.Code)
+		for _, cj := range lp.continueJumps {
+			b.chunk.Code[cj].ArgA = incrPos
 		}
 		b.emit(Instr{Op: OpLoad, ArgA: idxSlot})
 		b.emit(Instr{Op: OpConst, ArgA: oneIdx})
@@ -265,7 +282,70 @@ func (b *chunkBuilder) compileStmt(st ir.IRStmt, keepValue bool) error {
 		b.emit(Instr{Op: OpStore, ArgA: idxSlot})
 		b.emit(Instr{Op: OpJump, ArgA: loopStart})
 
-		b.chunk.Code[jmpEnd].ArgA = len(b.chunk.Code)
+		endPos := len(b.chunk.Code)
+		b.chunk.Code[jmpEnd].ArgA = endPos
+		for _, bj := range lp.breakJumps {
+			b.chunk.Code[bj].ArgA = endPos
+		}
+		if keepValue {
+			b.emit(Instr{Op: OpConst, ArgA: b.parent.addConst(nil)})
+		}
+		return nil
+
+	case "while":
+		loopStart := len(b.chunk.Code)
+		if err := b.compileExpr(*st.Expr); err != nil {
+			return err
+		}
+		jmpEnd := b.emit(Instr{Op: OpJumpIfFalse})
+		b.loops = append(b.loops, vmLoopPatch{})
+		for _, bst := range st.Body {
+			if err := b.compileStmt(bst, false); err != nil {
+				return err
+			}
+		}
+		lp := b.loops[len(b.loops)-1]
+		b.loops = b.loops[:len(b.loops)-1]
+		for _, cj := range lp.continueJumps {
+			b.chunk.Code[cj].ArgA = loopStart
+		}
+		b.emit(Instr{Op: OpJump, ArgA: loopStart})
+		endPos := len(b.chunk.Code)
+		b.chunk.Code[jmpEnd].ArgA = endPos
+		for _, bj := range lp.breakJumps {
+			b.chunk.Code[bj].ArgA = endPos
+		}
+		if keepValue {
+			b.emit(Instr{Op: OpConst, ArgA: b.parent.addConst(nil)})
+		}
+		return nil
+
+	case "break":
+		if len(b.loops) == 0 {
+			return errors.New("break outside of loop in VM compiler")
+		}
+		j := b.emit(Instr{Op: OpJump})
+		b.loops[len(b.loops)-1].breakJumps = append(b.loops[len(b.loops)-1].breakJumps, j)
+		return nil
+
+	case "continue":
+		if len(b.loops) == 0 {
+			return errors.New("continue outside of loop in VM compiler")
+		}
+		j := b.emit(Instr{Op: OpJump})
+		b.loops[len(b.loops)-1].continueJumps = append(b.loops[len(b.loops)-1].continueJumps, j)
+		return nil
+
+	case "index_assign":
+		if len(st.Args) < 3 {
+			return errors.New("index_assign expects (target, index, value)")
+		}
+		for _, a := range st.Args[:3] {
+			if err := b.compileExpr(a); err != nil {
+				return err
+			}
+		}
+		b.emit(Instr{Op: OpIndexAssign})
 		if keepValue {
 			b.emit(Instr{Op: OpConst, ArgA: b.parent.addConst(nil)})
 		}
@@ -413,6 +493,12 @@ func (b *chunkBuilder) compileExpr(expr ir.IRExpr) error {
 		return nil
 	case "verify":
 		return b.compileExpr(expr.Args[0])
+	case "try":
+		if err := b.compileExpr(expr.Args[0]); err != nil {
+			return err
+		}
+		b.emit(Instr{Op: OpTryUnwrap})
+		return nil
 	case "call":
 		if dot := strings.IndexByte(expr.Name, '.'); dot > 0 {
 			if _, isEnum := b.parent.enums[expr.Name[:dot]]; isEnum {
@@ -773,6 +859,39 @@ func runChunk(bm *BytecodeModule, chunkName string, args []any, captured map[str
 			default:
 				push(nil)
 			}
+		case OpIndexAssign:
+			val := pop()
+			idx := pop()
+			target := pop()
+			switch c := target.(type) {
+			case []any:
+				i, ok := asInt64(idx)
+				if !ok || int(i) < 0 || int(i) >= len(c) {
+					return nil, fmt.Errorf("VM list index %v out of bounds (len=%d)", idx, len(c))
+				}
+				c[int(i)] = val
+			case map[string]any:
+				c[asString(idx)] = val
+			default:
+				return nil, fmt.Errorf("VM cannot index-assign %T", target)
+			}
+		case OpTryUnwrap:
+			val := pop()
+			ev, ok := val.(EnumVal)
+			if !ok {
+				return nil, fmt.Errorf("VM ? requires Result or Option enum, got %T", val)
+			}
+			if (ev.Enum == "Result" && ev.Variant == "Ok") || (ev.Enum == "Option" && ev.Variant == "Some") {
+				if len(ev.Args) > 0 {
+					push(ev.Args[0])
+				} else {
+					push(nil)
+				}
+			} else if (ev.Enum == "Result" && ev.Variant == "Err") || (ev.Enum == "Option" && ev.Variant == "None") {
+				return ev, nil
+			} else {
+				return nil, fmt.Errorf("VM ? unexpected variant %s.%s", ev.Enum, ev.Variant)
+			}
 		case OpField:
 			target := pop()
 			if ev, ok := target.(EnumVal); ok && strings.HasPrefix(ins.SArg, "_arg_") {
@@ -959,12 +1078,85 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 		return tot, nil
 	case "join":
 		sep := asString(args[1])
-		arr := args[0].([]any)
+		arr, _ := args[0].([]any)
 		parts := make([]string, len(arr))
 		for i, x := range arr {
 			parts[i] = asString(x)
 		}
 		return strings.Join(parts, sep), nil
+	case "trim":
+		if len(args) == 0 {
+			return "", nil
+		}
+		return strings.TrimSpace(asString(args[0])), nil
+	case "replace":
+		if len(args) < 3 {
+			return asString(args[0]), nil
+		}
+		return strings.ReplaceAll(asString(args[0]), asString(args[1]), asString(args[2])), nil
+	case "lower":
+		return strings.ToLower(asString(args[0])), nil
+	case "upper":
+		return strings.ToUpper(asString(args[0])), nil
+	case "starts_with":
+		return len(args) >= 2 && strings.HasPrefix(asString(args[0]), asString(args[1])), nil
+	case "ends_with":
+		return len(args) >= 2 && strings.HasSuffix(asString(args[0]), asString(args[1])), nil
+	case "push":
+		base := append([]any(nil), args[0].([]any)...)
+		if len(args) > 1 {
+			base = append(base, args[1])
+		}
+		return base, nil
+	case "slice":
+		sIdx, _ := asInt64(args[1])
+		eIdx, _ := asInt64(args[2])
+		if s, ok := args[0].(string); ok {
+			r := []rune(s)
+			lo, hi := int(sIdx), int(eIdx)
+			if lo < 0 {
+				lo = 0
+			}
+			if hi > len(r) {
+				hi = len(r)
+			}
+			if lo > hi {
+				return "", nil
+			}
+			return string(r[lo:hi]), nil
+		}
+		items, _ := args[0].([]any)
+		lo, hi := int(sIdx), int(eIdx)
+		if lo < 0 {
+			lo = 0
+		}
+		if hi > len(items) {
+			hi = len(items)
+		}
+		if lo > hi {
+			return []any{}, nil
+		}
+		return append([]any(nil), items[lo:hi]...), nil
+	case "keys":
+		if m, ok := args[0].(map[string]any); ok {
+			ks := make([]string, 0, len(m))
+			for k := range m {
+				ks = append(ks, k)
+			}
+			sort.Strings(ks)
+			out := make([]any, len(ks))
+			for i, k := range ks {
+				out[i] = k
+			}
+			return out, nil
+		}
+		return []any{}, nil
+	case "has_key":
+		if m, ok := args[0].(map[string]any); ok && len(args) > 1 {
+			_, exists := m[asString(args[1])]
+			return exists, nil
+		}
+		return false, nil
 	}
 	if _, ok := bm.Chunks[name]; !ok {
 		if dot := strings.LastIndexByte(name, '.'); dot > 0 {
@@ -975,6 +1167,32 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 		}
 	}
 	return runChunk(bm, name, args, nil, steps, maxSteps)
+}
+
+// ReadDYBC loads a serialized .dybc bytecode container while restoring exact integer constants.
+func ReadDYBC(path string) (*BytecodeModule, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	var bm BytecodeModule
+	if err := dec.Decode(&bm); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", path, err)
+	}
+	for i, c := range bm.Constants {
+		if num, ok := c.(json.Number); ok {
+			if iv, err := num.Int64(); err == nil {
+				bm.Constants[i] = iv
+			} else if fv, err := num.Float64(); err == nil {
+				bm.Constants[i] = fv
+			} else {
+				bm.Constants[i] = num.String()
+			}
+		}
+	}
+	return &bm, nil
 }
 
 func compareValues(l, r any) int {

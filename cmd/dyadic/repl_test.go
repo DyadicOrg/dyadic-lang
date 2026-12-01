@@ -53,3 +53,44 @@ func TestREPLInteractiveSession(t *testing.T) {
 		}
 	}
 }
+
+func TestREPLASTRoutingCapsAndMutations(t *testing.T) {
+	script := strings.Join([]string{
+		"cap DiskRead {",
+		"  effect fs.read",
+		"  paths [\"**\"]",
+		"  risk read",
+		"}",
+		":bc 1 + 2",
+		"let m = {\"count\": 1}",
+		"m[\"count\"] += 4",
+		"m[\"count\"]",
+		"fs.exists(\"missing.txt\")",
+		"import std.compiler",
+		"let ir_res = compiler.compile_to_ir_json(\"fn add(x: Int) -> Int { return x }\")",
+		":type ir_res",
+		":quit",
+	}, "\n") + "\n"
+
+	var out, errBuf bytes.Buffer
+	code := runCLI([]string{"repl", "--sandbox", t.TempDir()}, strings.NewReader(script), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("repl failed (%d): %s\nstdout:\n%s", code, errBuf.String(), out.String())
+	}
+	if errBuf.Len() > 0 {
+		t.Fatalf("unexpected repl stderr: %s", errBuf.String())
+	}
+	got := out.String()
+	for _, want := range []string{
+		"fn __repl_eval():",
+		"m = {\"count\":5}",
+		"5",
+		"false",
+		"imported std.compiler",
+		"Result<Str, Str>",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in REPL AST routing output, got:\n%s", want, got)
+		}
+	}
+}

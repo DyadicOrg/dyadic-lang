@@ -71,6 +71,8 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdExportPOG(rest, stdout, stderr)
 	case "matrix-check":
 		return cmdMatrixCheck(rest, stdout, stderr)
+	case "matrix-export":
+		return cmdMatrixExport(rest, stdout, stderr)
 	case "lsp":
 		if err := lsp.NewServer().Serve(stdin, stdout); err != nil {
 			fmt.Fprintf(stderr, "lsp error: %v\n", err)
@@ -98,20 +100,21 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  check         Parse and type/capability/taint check a file or workspace")
-	fmt.Fprintln(w, "  build         Compile workspace to .dyc (ir), .dybc (vm), or .wasm binary")
-	fmt.Fprintln(w, "  run           Execute a workspace, source file, or compiled .dyc artifact")
-	fmt.Fprintln(w, "  test          Execute embedded test blocks in a workspace or source file")
-	fmt.Fprintln(w, "  disasm        Disassemble pure functions into dyadic.bc/1 VM instructions")
-	fmt.Fprintln(w, "  inspect       Print IR graphs, capabilities, roles, budgets, and review hash")
-	fmt.Fprintln(w, "  verify        Cryptographically verify a dyadic.blackbox.bundle/1 JSON file")
-	fmt.Fprintln(w, "  replay        Diff prior IR and recorded trace against updated IR and replay safely")
-	fmt.Fprintln(w, "  export-pog    Export an IR graph as a Dyadic Server /v1/pog JSON plan")
-	fmt.Fprintln(w, "  matrix-check  Inspect functions compatible with pure deterministic Matrix (.dm)")
-	fmt.Fprintln(w, "  lsp           Run Language Server Protocol over stdio")
-	fmt.Fprintln(w, "  repl          Start an interactive Dyadic evaluation and type/bytecode shell")
-	fmt.Fprintln(w, "  fmt           Format Dyadic source files consistently")
-	fmt.Fprintln(w, "  init          Scaffold a new Dyadic project")
-	fmt.Fprintln(w, "  version       Show toolchain and schema versions")
+	fmt.Fprintln(w, "  build          Compile workspace to .dyc (ir), .dybc (vm), or .wasm binary")
+	fmt.Fprintln(w, "  run            Execute a workspace, source file, .dyc IR, or .dybc bytecode")
+	fmt.Fprintln(w, "  test           Execute embedded test blocks in a workspace or source file")
+	fmt.Fprintln(w, "  disasm         Disassemble pure functions into dyadic.bc/1 VM instructions")
+	fmt.Fprintln(w, "  inspect        Print IR/bytecode summary, capabilities, budgets, and schemas")
+	fmt.Fprintln(w, "  verify         Verify a Black Box bundle or --schema IR/evidence file")
+	fmt.Fprintln(w, "  replay         Diff prior IR and recorded trace against updated IR and replay safely")
+	fmt.Fprintln(w, "  export-pog     Export an IR graph as a Dyadic Server /v1/pog JSON plan")
+	fmt.Fprintln(w, "  matrix-check   Inspect functions compatible with pure deterministic Matrix (.dm)")
+	fmt.Fprintln(w, "  matrix-export  Export deterministic pure functions as a Matrix (.dm) subset")
+	fmt.Fprintln(w, "  lsp            Run Language Server Protocol over stdio")
+	fmt.Fprintln(w, "  repl           Start an interactive Dyadic evaluation and type/bytecode shell")
+	fmt.Fprintln(w, "  fmt            Format Dyadic source files consistently")
+	fmt.Fprintln(w, "  init           Scaffold a new Dyadic project")
+	fmt.Fprintln(w, "  version        Show toolchain and schema versions")
 }
 
 type paramFlags map[string]any
@@ -491,6 +494,8 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	idemKey := fs.String("idempotency-key", "", "idempotency cursor key scoped into ledger entries")
 	approve := fs.Bool("approve", false, "approve explicit approval gates and ask capabilities")
 	allowNet := fs.Bool("net", false, "allow live outbound HTTP on allowlisted capability hosts")
+	allowShell := fs.Bool("shell", false, "allow sandboxed shell.exec on allowlisted capability commands")
+	useVM := fs.Bool("vm", false, "execute pure entrypoint on dyadic.bc/1 VM instead of tree-walker")
 	jsonOut := fs.Bool("json", false, "emit structured JSON result instead of summary text")
 	var params paramFlags
 	fs.Var(&params, "param", "parameter assignment key=value (repeatable)")
@@ -498,15 +503,39 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if fs.NArg() == 0 {
-		fmt.Fprintln(stderr, "run requires a workspace, source file, or .dyc path")
+		fmt.Fprintln(stderr, "run requires a workspace, source file, .dyc, or .dybc path")
 		return 2
 	}
 	target := fs.Arg(0)
+
+	if strings.HasSuffix(strings.ToLower(target), ".dybc") {
+		bm, err := vm.ReadDYBC(target)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		return runVMModule(bm, *graphName, params, *jsonOut, stdout, stderr)
+	}
+
 	_, _, mod, err := compileTarget(target)
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
+
+	if *useVM {
+		bm, err := vm.Compile(mod)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		entry := *graphName
+		if entry == "" {
+			entry = mod.Entrypoint
+		}
+		return runVMModule(bm, entry, params, *jsonOut, stdout, stderr)
+	}
+
 	res, err := runtime.Run(context.Background(), mod, *graphName, params, runtime.Options{
 		SandboxDir:     *sandboxDir,
 		MemoryPath:     *memPath,
@@ -514,6 +543,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		IdempotencyKey: *idemKey,
 		Stdout:         stdout,
 		AllowNetwork:   *allowNet,
+		AllowShell:     *allowShell,
 		AutoApprove:    *approve,
 	})
 	if res != nil && *bundleOut != "" && res.Bundle != nil {
@@ -548,21 +578,113 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runVMModule(bm *vm.BytecodeModule, entry string, params map[string]any, jsonOut bool, stdout, stderr io.Writer) int {
+	if entry == "" {
+		if _, ok := bm.Chunks["main"]; ok {
+			entry = "main"
+		} else {
+			var topChunks []string
+			for name := range bm.Chunks {
+				if !strings.HasPrefix(name, "__lambda_") {
+					topChunks = append(topChunks, name)
+				}
+			}
+			sort.Strings(topChunks)
+			if len(topChunks) == 1 {
+				entry = topChunks[0]
+			} else if len(topChunks) > 1 {
+				fmt.Fprintf(stderr, "bytecode module contains multiple functions %v; specify --graph <name>\n", topChunks)
+				return 2
+			}
+		}
+	}
+	chunk, ok := bm.Chunks[entry]
+	if !ok {
+		fmt.Fprintf(stderr, "function %q is not a pure VM entrypoint (run without --vm for workflows)\n", entry)
+		return 1
+	}
+	argVals := make([]any, len(chunk.Params))
+	for i, pname := range chunk.Params {
+		if params == nil {
+			fmt.Fprintf(stderr, "missing parameter %q for VM function %q (pass --param %s=...)\n", pname, entry, pname)
+			return 2
+		}
+		v, exists := params[pname]
+		if !exists {
+			fmt.Fprintf(stderr, "missing parameter %q for VM function %q (pass --param %s=...)\n", pname, entry, pname)
+			return 2
+		}
+		argVals[i] = v
+	}
+	val, err := vm.Execute(bm, entry, argVals, 10_000_000)
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"schema":   bm.Schema,
+			"module":   bm.Module,
+			"function": entry,
+			"status":   "completed",
+			"result":   val,
+		})
+		return 0
+	}
+	if val != nil {
+		fmt.Fprintf(stdout, "result: %v\n", val)
+	}
+	fmt.Fprintf(stdout, "vm=%s fn=%s status=completed\n", bm.Module, entry)
+	return 0
+}
+
 func cmdInspect(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	jsonOut := fs.Bool("json", false, "output raw dyadic.ir/1 JSON")
+	jsonOut := fs.Bool("json", false, "output raw IR/bytecode JSON")
+	schemaCheck := fs.Bool("schema", false, "validate artifact against canonical schema")
 	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
-		fmt.Fprintln(stderr, "inspect requires a source path or .dyc artifact")
+		fmt.Fprintln(stderr, "inspect requires a source path, .dyc, or .dybc artifact")
 		return 2
 	}
-	_, _, mod, err := compileTarget(fs.Arg(0))
+	target := fs.Arg(0)
+	if strings.HasSuffix(strings.ToLower(target), ".dybc") {
+		bm, err := vm.ReadDYBC(target)
+		if err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if *schemaCheck && (bm.Schema != "dyadic.bc/1" || strings.TrimSpace(bm.Module) == "") {
+			fmt.Fprintf(stderr, "bytecode schema error: invalid schema %q or empty module\n", bm.Schema)
+			return 1
+		}
+		if *jsonOut {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(bm)
+			return 0
+		}
+		fmt.Fprintf(stdout, "module: %s (schema=%s constants=%d chunks=%d)\n",
+			bm.Module, bm.Schema, len(bm.Constants), len(bm.Chunks))
+		fmt.Fprint(stdout, vm.Disassemble(bm))
+		return 0
+	}
+
+	_, _, mod, err := compileTarget(target)
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
 		return 1
+	}
+	if *schemaCheck {
+		if err := interop.ValidateIRSchema(mod); err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
 	}
 	if *jsonOut {
 		enc := json.NewEncoder(stdout)
@@ -591,18 +713,58 @@ func cmdInspect(args []string, stdout, stderr io.Writer) int {
 func cmdVerify(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	schemaCheck := fs.Bool("schema", false, "validate dyadic.ir/1, dyadic.evidence/1, or Black Box bundle against canonical schema")
 	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
-		fmt.Fprintln(stderr, "verify requires a Black Box bundle JSON path")
+		fmt.Fprintln(stderr, "verify requires an artifact or Black Box bundle JSON path")
 		return 2
 	}
-	raw, err := os.ReadFile(fs.Arg(0))
+	target := fs.Arg(0)
+	raw, err := os.ReadFile(target)
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
+
+	if *schemaCheck {
+		var hdr struct {
+			Schema string `json:"schema"`
+			Format string `json:"format"`
+		}
+		if err := json.Unmarshal(raw, &hdr); err != nil {
+			fmt.Fprintf(stderr, "invalid JSON artifact: %v\n", err)
+			return 1
+		}
+		switch hdr.Schema {
+		case ir.SchemaVersion:
+			mod, err := ir.ReadDYC(target)
+			if err != nil {
+				fmt.Fprintf(stderr, "FAILED: %v\n", err)
+				return 1
+			}
+			if err := interop.ValidateIRSchema(mod); err != nil {
+				fmt.Fprintf(stderr, "FAILED: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stdout, "VERIFIED ir module=%s graphs=%d review=%s\n", mod.Module, len(mod.Graphs), shortHash(mod.ReviewSHA256))
+			return 0
+		case "dyadic.evidence/1":
+			var ev runtime.EvidenceBundle
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				fmt.Fprintf(stderr, "invalid JSON evidence: %v\n", err)
+				return 1
+			}
+			if err := interop.ValidateEvidenceSchema(&ev); err != nil {
+				fmt.Fprintf(stderr, "FAILED: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stdout, "VERIFIED evidence run=%s graph=%s findings=%d\n", ev.RunID, ev.Graph, len(ev.Findings))
+			return 0
+		}
+	}
+
 	var bundle blackbox.Bundle
 	if err := json.Unmarshal(raw, &bundle); err != nil {
 		fmt.Fprintf(stderr, "invalid JSON bundle: %v\n", err)
@@ -761,6 +923,43 @@ func cmdMatrixCheck(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func cmdMatrixExport(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("matrix-export", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	outPath := fs.String("o", "", "output Matrix .dm path (defaults to stdout)")
+	if err := parseFlags(fs, args); err != nil {
+		return 2
+	}
+	if fs.NArg() == 0 {
+		fmt.Fprintln(stderr, "matrix-export requires a source path or .dyc artifact")
+		return 2
+	}
+	_, _, mod, err := compileTarget(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	dm, err := interop.ExportMatrixDM(mod)
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if *outPath != "" {
+		if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if err := os.WriteFile(*outPath, []byte(dm), 0o644); err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		fmt.Fprintf(stdout, "exported %s\n", *outPath)
+		return 0
+	}
+	_, _ = io.WriteString(stdout, dm)
+	return 0
+}
+
 func cmdFmt(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("fmt", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -804,9 +1003,14 @@ func cmdFmt(args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdInit(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := parseFlags(fs, args); err != nil {
+		return 2
+	}
 	dir := "."
-	if len(args) > 0 {
-		dir = args[0]
+	if fs.NArg() > 0 {
+		dir = fs.Arg(0)
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
 		fmt.Fprintln(stderr, err.Error())

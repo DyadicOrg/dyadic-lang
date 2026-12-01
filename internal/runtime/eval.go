@@ -121,8 +121,15 @@ func RunTests(ctx context.Context, mod *ir.IRModule, opts Options) (*TestReport,
 		}
 
 		local := make(map[string]any)
-		_, _, err := execStmts(ctx, sess, &synthGraph, funcsByID, enumsByID, td.Body, local, nil, 0)
+		_, sig, err := execStmts(ctx, sess, &synthGraph, funcsByID, enumsByID, td.Body, local, nil, 0)
 		_ = os.RemoveAll(sandbox)
+		if err != nil {
+			var ce controlErr
+			if errors.As(err, &ce) && ce.sig == sigReturn {
+				err = nil
+			}
+		}
+		_ = sig
 
 		tr := TestResult{Name: td.Name, Passed: err == nil}
 		if err != nil {
@@ -220,6 +227,28 @@ func evalExpr(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[st
 			return nil, nil
 		}
 		return evalExpr(ctx, sess, g, funcs, enums, expr.Args[0], env, futures, depth+1)
+	case "try":
+		if len(expr.Args) == 0 {
+			return nil, nil
+		}
+		inner, err := evalExpr(ctx, sess, g, funcs, enums, expr.Args[0], env, futures, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		ev, ok := inner.(EnumValue)
+		if !ok {
+			return nil, fmt.Errorf("operator ? requires Result or Option enum value, got %T", inner)
+		}
+		if (ev.Enum == "Result" && ev.Variant == "Ok") || (ev.Enum == "Option" && ev.Variant == "Some") {
+			if len(ev.Args) > 0 {
+				return ev.Args[0], nil
+			}
+			return nil, nil
+		}
+		if (ev.Enum == "Result" && ev.Variant == "Err") || (ev.Enum == "Option" && ev.Variant == "None") {
+			return nil, controlErr{sig: sigReturn, val: ev}
+		}
+		return nil, fmt.Errorf("operator ? unexpected enum variant %s.%s", ev.Enum, ev.Variant)
 	case "unary":
 		v, err := evalExpr(ctx, sess, g, funcs, enums, expr.Args[0], env, futures, depth+1)
 		if err != nil {
@@ -315,12 +344,15 @@ func evalExpr(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[st
 			branch = expr.Then
 		}
 		local := cloneMap(env)
-		last, returned, err := execStmts(ctx, sess, g, funcs, enums, branch, local, futures, depth)
+		last, sig, err := execStmts(ctx, sess, g, funcs, enums, branch, local, futures, depth)
 		mergeAssigned(env, local, branch, nil)
-		if returned && err == nil {
-			return returnSignal{value: last}, nil
+		if err != nil {
+			return nil, err
 		}
-		return last, err
+		if sig != sigNone {
+			return nil, controlErr{sig: sig, val: last}
+		}
+		return last, nil
 	case "match":
 		subj, err := evalExpr(ctx, sess, g, funcs, enums, *expr.Cond, env, futures, depth)
 		if err != nil {
@@ -336,12 +368,15 @@ func evalExpr(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[st
 				local[k] = v
 			}
 			if len(arm.Stmts) > 0 {
-				val, returned, err := execStmts(ctx, sess, g, funcs, enums, arm.Stmts, local, futures, depth)
+				val, sig, err := execStmts(ctx, sess, g, funcs, enums, arm.Stmts, local, futures, depth)
 				mergeAssigned(env, local, arm.Stmts, binds)
-				if returned && err == nil {
-					return returnSignal{value: val}, nil
+				if err != nil {
+					return nil, err
 				}
-				return val, err
+				if sig != sigNone {
+					return nil, controlErr{sig: sig, val: val}
+				}
+				return val, nil
 			}
 			return evalExpr(ctx, sess, g, funcs, enums, arm.Body, local, futures, depth)
 		}
@@ -388,8 +423,62 @@ func matchPattern(arm ir.IRMatchArm, subj any) (bool, map[string]any) {
 	return asString(subj) == arm.Pattern, nil
 }
 
-type returnSignal struct {
-	value any
+type stmtSignal int
+
+const (
+	sigNone stmtSignal = iota
+	sigReturn
+	sigBreak
+	sigContinue
+)
+
+type controlErr struct {
+	sig stmtSignal
+	val any
+}
+
+func (c controlErr) Error() string { return "control flow signal" }
+
+func cloneAndIndexSet(colVal, idxVal, newVal any) (any, error) {
+	switch c := colVal.(type) {
+	case []any:
+		cloned := append([]any(nil), c...)
+		if err := applyIndexSetInPlace(cloned, idxVal, newVal); err != nil {
+			return nil, err
+		}
+		return cloned, nil
+	case map[string]any:
+		cloned := make(map[string]any, len(c)+1)
+		for k, v := range c {
+			cloned[k] = v
+		}
+		if err := applyIndexSetInPlace(cloned, idxVal, newVal); err != nil {
+			return nil, err
+		}
+		return cloned, nil
+	default:
+		return nil, fmt.Errorf("cannot index-assign value of type %T", colVal)
+	}
+}
+
+func applyIndexSetInPlace(colVal, idxVal, newVal any) error {
+	switch c := colVal.(type) {
+	case []any:
+		idx, ok := asInt64(idxVal)
+		if !ok {
+			return errors.New("list index assignment requires Int index")
+		}
+		if int(idx) < 0 || int(idx) >= len(c) {
+			return fmt.Errorf("list index %d out of bounds (len=%d)", idx, len(c))
+		}
+		c[int(idx)] = newVal
+		return nil
+	case map[string]any:
+		c[asString(idxVal)] = newVal
+		return nil
+	default:
+		return fmt.Errorf("cannot index-assign value of type %T", colVal)
+	}
 }
 
 func mergeAssigned(outer, inner map[string]any, stmts []ir.IRStmt, shadowed map[string]any) {
@@ -409,67 +498,157 @@ func mergeAssigned(outer, inner map[string]any, stmts []ir.IRStmt, shadowed map[
 	}
 }
 
-func execStmts(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[string]ir.IRFunction, enums map[string]ir.IREnum, stmts []ir.IRStmt, local map[string]any, futures map[string]any, depth int) (any, bool, error) {
+func execStmts(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[string]ir.IRFunction, enums map[string]ir.IREnum, stmts []ir.IRStmt, local map[string]any, futures map[string]any, depth int) (any, stmtSignal, error) {
 	var last any
 	for _, st := range stmts {
 		switch st.Kind {
 		case "let":
 			v, err := evalExpr(ctx, sess, g, funcs, enums, *st.Expr, local, futures, depth+1)
 			if err != nil {
-				return nil, false, err
+				var ce controlErr
+				if errors.As(err, &ce) {
+					return ce.val, ce.sig, nil
+				}
+				return nil, sigNone, err
 			}
 			local[st.Name] = v
 			last = v
 		case "assign":
 			v, err := evalExpr(ctx, sess, g, funcs, enums, *st.Expr, local, futures, depth+1)
 			if err != nil {
-				return nil, false, err
+				var ce controlErr
+				if errors.As(err, &ce) {
+					return ce.val, ce.sig, nil
+				}
+				return nil, sigNone, err
 			}
 			local[st.Name] = v
 			last = v
+		case "index_assign":
+			if len(st.Args) < 3 {
+				return nil, sigNone, errors.New("index_assign expects (target, index, value)")
+			}
+			colVal, err := evalExpr(ctx, sess, g, funcs, enums, st.Args[0], local, futures, depth+1)
+			if err != nil {
+				var ce controlErr
+				if errors.As(err, &ce) {
+					return ce.val, ce.sig, nil
+				}
+				return nil, sigNone, err
+			}
+			idxVal, err := evalExpr(ctx, sess, g, funcs, enums, st.Args[1], local, futures, depth+1)
+			if err != nil {
+				var ce controlErr
+				if errors.As(err, &ce) {
+					return ce.val, ce.sig, nil
+				}
+				return nil, sigNone, err
+			}
+			newVal, err := evalExpr(ctx, sess, g, funcs, enums, st.Args[2], local, futures, depth+1)
+			if err != nil {
+				var ce controlErr
+				if errors.As(err, &ce) {
+					return ce.val, ce.sig, nil
+				}
+				return nil, sigNone, err
+			}
+			if err := applyIndexSetInPlace(colVal, idxVal, newVal); err != nil {
+				return nil, sigNone, err
+			}
+			last = newVal
 		case "for":
 			iterVal, err := evalExpr(ctx, sess, g, funcs, enums, *st.Expr, local, futures, depth+1)
 			if err != nil {
-				return nil, false, err
+				var ce controlErr
+				if errors.As(err, &ce) {
+					return ce.val, ce.sig, nil
+				}
+				return nil, sigNone, err
 			}
 			items := toSlice(iterVal)
-			if len(items) > 10000 {
-				return nil, false, fmt.Errorf("bounded loop limit exceeded (%d items)", len(items))
+			if len(items) > 100000 {
+				return nil, sigNone, fmt.Errorf("bounded loop limit exceeded (%d items)", len(items))
 			}
 			for i, item := range items {
 				if st.IndexName != "" {
 					local[st.IndexName] = int64(i)
 				}
 				local[st.Name] = item
-				val, returned, err := execStmts(ctx, sess, g, funcs, enums, st.Body, local, futures, depth+1)
+				val, sig, err := execStmts(ctx, sess, g, funcs, enums, st.Body, local, futures, depth+1)
 				if err != nil {
-					return nil, false, err
+					return nil, sigNone, err
 				}
 				last = val
-				if returned {
-					return val, true, nil
+				if sig == sigReturn {
+					return val, sigReturn, nil
+				}
+				if sig == sigBreak {
+					break
 				}
 			}
+		case "while":
+			const maxWhileSteps = 100000
+			steps := 0
+			for {
+				condVal, err := evalExpr(ctx, sess, g, funcs, enums, *st.Expr, local, futures, depth+1)
+				if err != nil {
+					var ce controlErr
+					if errors.As(err, &ce) {
+						return ce.val, ce.sig, nil
+					}
+					return nil, sigNone, err
+				}
+				if !asBool(condVal) {
+					break
+				}
+				steps++
+				if steps > maxWhileSteps {
+					return nil, sigNone, fmt.Errorf("while loop iteration limit exceeded (%d steps)", maxWhileSteps)
+				}
+				val, sig, err := execStmts(ctx, sess, g, funcs, enums, st.Body, local, futures, depth+1)
+				if err != nil {
+					return nil, sigNone, err
+				}
+				last = val
+				if sig == sigReturn {
+					return val, sigReturn, nil
+				}
+				if sig == sigBreak {
+					break
+				}
+			}
+		case "break":
+			return nil, sigBreak, nil
+		case "continue":
+			return nil, sigContinue, nil
 		case "return":
 			if st.Expr != nil {
 				v, err := evalExpr(ctx, sess, g, funcs, enums, *st.Expr, local, futures, depth+1)
-				return v, true, err
+				if err != nil {
+					var ce controlErr
+					if errors.As(err, &ce) {
+						return ce.val, ce.sig, nil
+					}
+					return nil, sigNone, err
+				}
+				return v, sigReturn, nil
 			}
-			return nil, true, nil
+			return nil, sigReturn, nil
 		case "expr":
 			if st.Expr != nil {
 				v, err := evalExpr(ctx, sess, g, funcs, enums, *st.Expr, local, futures, depth+1)
 				if err != nil {
-					return nil, false, err
-				}
-				if sig, isRet := v.(returnSignal); isRet {
-					return sig.value, true, nil
+					var ce controlErr
+					if errors.As(err, &ce) {
+						return ce.val, ce.sig, nil
+					}
+					return nil, sigNone, err
 				}
 				last = v
 			}
 		}
 	}
-	return last, false, nil
+	return last, sigNone, nil
 }
 
 func callClosure(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[string]ir.IRFunction, enums map[string]ir.IREnum, cl *Closure, args []any, depth int) (any, error) {
@@ -482,8 +661,16 @@ func callClosure(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map
 			local[p.Name] = args[i]
 		}
 	}
-	val, _, err := execStmts(ctx, sess, g, funcs, enums, cl.Body, local, nil, depth+1)
-	return val, err
+	val, sig, err := execStmts(ctx, sess, g, funcs, enums, cl.Body, local, nil, depth+1)
+	if err != nil {
+		var ce controlErr
+		if errors.As(err, &ce) && ce.sig == sigReturn {
+			return ce.val, nil
+		}
+		return nil, err
+	}
+	_ = sig
+	return val, nil
 }
 
 func evalPureFunction(funcs map[string]ir.IRFunction, enums map[string]ir.IREnum, fn ir.IRFunction, args []any, depth int) (any, error) {
@@ -497,10 +684,14 @@ func evalPureFunction(funcs map[string]ir.IRFunction, enums map[string]ir.IREnum
 		}
 	}
 	val, _, err := execStmts(context.Background(), nil, nil, funcs, enums, fn.Body, local, nil, depth+1)
-	if sig, ok := val.(returnSignal); ok {
-		val = sig.value
+	if err != nil {
+		var ce controlErr
+		if errors.As(err, &ce) && ce.sig == sigReturn {
+			return ce.val, nil
+		}
+		return nil, err
 	}
-	return val, err
+	return val, nil
 }
 
 func callPureOrBuiltin(funcs map[string]ir.IRFunction, enums map[string]ir.IREnum, name string, args []any, depth int) (any, error) {

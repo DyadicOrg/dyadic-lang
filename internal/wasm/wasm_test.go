@@ -229,3 +229,100 @@ pub fn is_alice(name: Str) -> Bool {
 		}
 	}
 }
+
+func TestWasmWhileBreakContinueAndNestedIfExecution(t *testing.T) {
+	src := `module demo.wasmloops
+
+pub fn while_sum(limit: Int) -> Int {
+  let i = 0
+  let total = 0
+  while i < limit {
+    i += 1
+    if i % 2 == 0 {
+      continue
+    }
+    if i > 7 {
+      break
+    }
+    total += i
+  }
+  total
+}
+
+pub fn range_break_continue(n: Int) -> Int {
+  let acc = 0
+  for idx, val in range(1, n) {
+    if idx == 1 {
+      continue
+    }
+    if val > 5 {
+      break
+    }
+    acc += val
+  }
+  acc
+}
+
+pub fn list_break_continue() -> Int {
+  let acc = 0
+  for item in [2, 3, 5, 9, 11] {
+    if item == 3 {
+      continue
+    }
+    if item == 9 {
+      break
+    }
+    acc += item
+  }
+  acc
+}
+`
+	mf, err := parser.ParseFile("wasm_loops.dy", project.KindSource, src)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	prog, err := types.Check(nil, []*ast.ModuleFile{mf})
+	if err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	mod, err := ir.Compile(prog)
+	if err != nil {
+		t.Fatalf("compile IR: %v", err)
+	}
+	wasmBytes, _, err := Compile(mod)
+	if err != nil {
+		t.Fatalf("compile wasm: %v", err)
+	}
+	nodeExe, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not present on PATH to instantiate .wasm binary")
+	}
+	wasmPath := filepath.Join(t.TempDir(), "loops.wasm")
+	if err := os.WriteFile(wasmPath, wasmBytes, 0o644); err != nil {
+		t.Fatalf("write wasm: %v", err)
+	}
+
+	script := `const fs = require("fs");
+(async () => {
+  const bytes = fs.readFileSync(process.argv[1]);
+  const { instance } = await WebAssembly.instantiate(bytes);
+  console.log(JSON.stringify({
+    whileSum: instance.exports.while_sum(12n).toString(),
+    rangeBC: instance.exports.range_break_continue(10n).toString(),
+    listBC: instance.exports.list_break_continue().toString(),
+  }));
+})();`
+	out, err := exec.Command(nodeExe, "-e", script, wasmPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node wasm execution failed: %v\n%s", err, string(out))
+	}
+	got := string(out)
+	// while_sum(12): 1 + 3 + 5 + 7 = 16
+	// range_break_continue(10): range(1,10) -> idx 0(1) + skip idx 1(2) + 3 + 4 + 5 = 13
+	// list_break_continue(): 2 + (skip 3) + 5 + (stop 9) = 7
+	for _, want := range []string{`"whileSum":"16"`, `"rangeBC":"13"`, `"listBC":"7"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %s in wasm output, got: %s", want, got)
+		}
+	}
+}

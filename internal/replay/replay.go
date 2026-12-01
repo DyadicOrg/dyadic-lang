@@ -93,7 +93,7 @@ func Plan(prevMod *ir.IRModule, priorTrace *runtime.ExecutionResult, nextMod *ir
 		}
 
 		isMutating := n.Risk == "mutate" || n.Risk == "danger"
-		priorSucceeded := hadTrace && (tr.Status == "completed" || tr.Status == "reused")
+		priorSucceeded := hadTrace && (tr.Status == "completed" || tr.Status == "reused" || tr.Status == "idempotent_reused")
 		sameHash := hadPrev && prevN.ContentHash == n.ContentHash
 
 		if depsValid && sameHash && priorSucceeded {
