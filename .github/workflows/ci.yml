@@ -43,3 +43,8 @@ jobs:
           ./dyadic build examples/wasm-math -o /tmp/math.wasm
           ./dyadic build examples/wasm-math --target vm -o /tmp/math.dybc
           ./dyadic disasm examples/wasm-math
+          ./dyadic run /tmp/math.dybc --graph fib --param n=10
+          ./dyadic run --vm examples/wasm-math --graph gcd --param a=48 --param b=18
+          ./dyadic inspect --schema /tmp/hello.dyc
+          ./dyadic verify --schema /tmp/hello.dyc
+          ./dyadic matrix-export std/math.dy -o /tmp/math.dm

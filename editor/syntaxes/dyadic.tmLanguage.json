@@ -42,7 +42,7 @@
         },
         {
           "name": "keyword.control.dyadic",
-          "match": "\\b(let|if|else|match|when|retry|backoff|timeout|on|failure|stop|continue|require|approval|verify|using|with|within|for|return|allow|ask|deny|mode|audit)\\b"
+          "match": "\\b(let|if|else|match|when|retry|backoff|timeout|on|failure|stop|break|continue|require|approval|verify|using|with|within|for|while|in|return|allow|ask|deny|mode|audit|and|or|not)\\b"
         },
         {
           "name": "constant.language.dyadic",
@@ -72,7 +72,7 @@
     },
     "operators": {
       "patterns": [
-        { "name": "keyword.operator.dyadic", "match": "\\|>|->|=>|==|!=|<=|>=|&&|\\|\\||[+\\-*/%<>!=]" }
+        { "name": "keyword.operator.dyadic", "match": "\\|>|->|=>|==|!=|<=|>=|&&|\\|\\||\\+=|-=|\\*=|/=|[+\\-*/%<>!=?]" }
       ]
     }
   }

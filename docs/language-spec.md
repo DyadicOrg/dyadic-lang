@@ -148,12 +148,14 @@ pub speculatable fx search(q: Str) -> Tainted<List<SearchHit>> with [WebRead] {
 }
 ```
 
-### Closures, Maps, Iteration, Pattern Matching, and Embedded Tests
+### Closures, Maps, Control Flow, Error Propagation, Pattern Matching, and Embedded Tests
 
 Pure functions, effectful functions, and workflows also support:
 
-- **Maps**: `Map<K, V>` literals (`{:}` for empty, `{ "k": v }` for entries), indexing `m["k"]`, and pure helpers (`keys`, `values`, `has_key`, `merge`).
-- **Lambdas & Pipelines**: `(x) => expr`, `(acc, x) => expr`, and single-parameter `x => expr` composable with `|>` pipelines (`map`, `filter`, `fold`, `any`, `all`).
-- **Bounded Loops**: `for item in collection { ... }` and `for idx, item in collection { ... }` (taint propagates onto element bindings automatically).
+- **Maps & Mutation**: `Map<K, V>` literals (`{:}` for empty, `{ "k": v }` for entries), indexing `m["k"]`, index assignment `m["k"] = v` / `xs[i] = v`, compound assignment (`+=`, `-=`, `*=`, `/=`), and pure helpers (`keys`, `values`, `has_key`, `merge`).
+- **Lambdas, First-Class Function Types & Pipelines**: `fn(A, B) -> R` type signatures, `(x) => expr`, `(acc, x) => expr`, and single-parameter `x => expr` composable with `|>` pipelines (`map`, `filter`, `fold`, `any`, `all`).
+- **Loops & Control Flow**: Bounded `for item in collection { ... }` / `for idx, item in collection { ... }`, conditional `while cond { ... }` loops, and `break` / `continue` across Go evaluator, bytecode VM, canonical IR `loop` nodes, and Wasm 1.0 binaries.
+- **Error Propagation (`?`) & Generics**: Generic functions, structs, and enums (`Option<T>`, `Result<T, E>`) with postfix `?` unwrapping `Option.Some` / `Result.Ok` and early-returning `Option.None` / `Result.Err`.
+- **Sandboxed Capabilities (`fs`, `shell`, `commands`)**: Read-safe `fs.exists` and `fs.list`, plus `shell.exec` governed by `risk danger` capability declarations, optional `commands [...]` prefix allowlists, and explicit runtime opt-in (`--shell`).
 - **Algebraic Enums & Exhaustive `match`**: Constructors like `Outcome.Ok(val)` and qualified pattern arms (`Outcome.Ok(v) => ...`, literal arms, `_ => ...`, block arms `{ ... }`).
 - **Embedded Tests (`test`)**: Top-level `test "description" { assert_eq(...) }` blocks executed by `dyadic test` across pure functions and sandboxed workflows.

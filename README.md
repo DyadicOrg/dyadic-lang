@@ -2,7 +2,7 @@
 
 `dyadic-lang` is a capability-typed programming language, compiler, stack bytecode VM (`dyadic.bc/1`), WebAssembly binary backend (`.wasm`), core DAG IR (`dyadic.ir/1`), Black Box evidence verifier, and Language Server built around verifiable execution graphs and agent workflows.
 
-Pure functions (`fn`), effectful functions (`fx`), and durable operation graphs (`workflow`) compile into content-addressed DAGs with explicit capability grants, taint tracking (`Tainted<T>`), generic types/enums/functions (`Option<T>`, `Result<T, E>`), module-qualified imports, algebraic enums with exhaustive `match`, lambdas and collection pipelines (`|>`), bounded loops (`for`), atomic workspace patching (`workspace.patch`), durable idempotency ledgers, model roles with fallback routing, resource budgets, embedded `test` blocks, an interactive REPL, and Ed25519 hash-chained execution traces (`dyadic.blackbox.bundle/1`).
+Pure functions (`fn`), effectful functions (`fx`), and durable operation graphs (`workflow`) compile into content-addressed DAGs with explicit capability grants, command-prefixed `shell.exec` allowlists, taint tracking (`Tainted<T>`), generic types/enums/functions (`Option<T>`, `Result<T, E>`), first-class `fn(A) -> R` function values, `?` error propagation, `while` / `break` / `continue` and bounded `for` loops, compound assignment (`+=`, `-=`, `*=`, `/=`) and map/list index mutation (`m[k] = v`), module-qualified imports, algebraic enums with exhaustive `match`, lambdas and collection pipelines (`|>`), atomic workspace patching (`workspace.patch`), durable idempotency ledgers, model roles with fallback routing, resource budgets, embedded `test` blocks, an interactive REPL, and Ed25519 hash-chained execution traces (`dyadic.blackbox.bundle/1`).
 
 ## Design Principles
 
@@ -15,11 +15,11 @@ Pure functions (`fn`), effectful functions (`fx`), and durable operation graphs 
 
 ## Bootstrap Compiler Host
 
-`dyadic` is currently implemented as a bootstrap toolchain in dependency-free Go (`Go 1.26+` stdlib only) while standard library modules and the self-hosted Dyadic tokenizer (`std/core.dyt`, `std/text.dy`, `std/collections.dy`, `std/verify.dy`, `std/math.dy`, `std/selfhost.dy`) are written directly in Dyadic. Programs compile down to:
+`dyadic` is currently implemented as a bootstrap toolchain in dependency-free Go (`Go 1.26+` stdlib only) while standard library modules and the self-hosted tokenizer and IR compiler frontend (`std/core.dyt`, `std/text.dy`, `std/collections.dy`, `std/verify.dy`, `std/math.dy`, `std/selfhost.dy`, `std/compiler.dy`) are written directly in Dyadic. Programs compile down to:
 
 - `dyadic.ir/1` (`.dyc`) portable DAG artifacts
-- `dyadic.bc/1` (`.dybc`) deterministic stack VM bytecode (`dyadic disasm`)
-- Binary WebAssembly 1.0 (`.wasm`) modules with `Int`, `Float` (`f64`), `Bool`, bounded `for` loops, and linear-memory UTF-8 `Str` bump allocation (`dyadic build --target wasm`)
+- `dyadic.bc/1` (`.dybc`) deterministic stack VM bytecode (`dyadic disasm`, `dyadic run --vm` / `dyadic run foo.dybc`)
+- Binary WebAssembly 1.0 (`.wasm`) modules with `Int`, `Float` (`f64`), `Bool`, `while`/`for`/`break`/`continue` control flow, and linear-memory UTF-8 `Str` bump allocation (`dyadic build --target wasm`)
 
 ## File Extensions
 
@@ -89,14 +89,15 @@ dyadic matrix-check examples/hello
 
 - `dyadic check <path>`: Parse and run static type, purity, module visibility, capability, speculation, and taint checks (`--locked`, `--json`)
 - `dyadic build <path>`: Compile workspace or source to `--target ir` (`.dyc`), `--target vm` (`.dybc`), or `--target wasm` (`.wasm`)
-- `dyadic run <path-or-.dyc>`: Execute a graph or pure function with sandbox, budget, leases, memory, durable idempotency ledger (`--ledger`, `--idempotency-key`), fallback routing, and Black Box bundle / trace export
+- `dyadic run <path-or-artifact>`: Execute a workflow, pure function, `.dyc` IR, or `.dybc` bytecode with sandbox, budget, leases, memory, durable idempotency ledger (`--ledger`, `--idempotency-key`), `--vm`, `--shell`, fallback routing, and Black Box bundle / trace export
 - `dyadic test <path>`: Discover and execute all `test "..." { ... }` blocks across stdlib, workspaces, and workflows
 - `dyadic disasm <path-or-.dyc>`: Print stack bytecode instructions (`dyadic.bc/1`) for compiled pure functions and closures
-- `dyadic inspect <path-or-.dyc>`: Print module metadata, capabilities, DAG nodes, dependencies, and content hashes
-- `dyadic verify <bundle.json>`: Verify event chain continuity, RFC 8785 canonical encoding, salted commitments, and Ed25519 checkpoints
+- `dyadic inspect <path-or-artifact>`: Print IR/bytecode metadata, capabilities, DAG nodes, dependencies, content hashes, and optional `--schema` validation
+- `dyadic verify <file.json>`: Cryptographically verify a Black Box bundle or validate `--schema` `dyadic.ir/1` / `dyadic.evidence/1` files
 - `dyadic replay --prev <a.dyc> --trace <trace.json> --next <b.dyc>`: Classify nodes (`preserved`, `recheck`, `redo`, `blocked_effect`) and safely replay
 - `dyadic export-pog <path-or-.dyc>`: Export DAG to `/v1/pog` plan JSON (or POST live with `--submit <url> --token <bearer>`)
 - `dyadic matrix-check <path-or-.dyc>`: Report compatibility with pure deterministic Matrix (`.dm`)
+- `dyadic matrix-export <path-or-.dyc>`: Export pure Matrix-compatible functions as `.dm` source (`-o` or stdout)
 - `dyadic lsp`: Run workspace-aware stdio JSON-RPC Language Server (`publishDiagnostics`, `documentSymbol`, `definition`, `completion`, `hover`)
 - `dyadic repl`: Interactive session with `:type`, `:ir`, `:bc`, `:reset`, and `std.*` imports
 - `dyadic fmt <path>`: Comment-preserving canonical formatter (`--check`)
@@ -117,7 +118,7 @@ dyadic matrix-check examples/hello
 - `internal/interop/`: `/v1/pog` plan exporter/HTTP submitter and pure Matrix compatibility analyzer
 - `internal/format/`: Canonical comment-preserving source formatter
 - `internal/lsp/`: Workspace-aware Language Server Protocol server over stdio
-- `std/`: Standard library embedded via `std.BuiltinModules` ([core.dyt](std/core.dyt), [text.dy](std/text.dy), [collections.dy](std/collections.dy), [verify.dy](std/verify.dy))
+- `std/`: Standard library embedded via `std.BuiltinModules` ([core.dyt](std/core.dyt), [text.dy](std/text.dy), [collections.dy](std/collections.dy), [verify.dy](std/verify.dy), [math.dy](std/math.dy), [selfhost.dy](std/selfhost.dy), [compiler.dy](std/compiler.dy))
 - `schemas/`: JSON Schemas for `dyadic.ir/1` and `dyadic.evidence/1`
 - `editor/syntaxes/`: TextMate grammar for `.dy`, `.dyt`, `.dyw`, `.dyp`, `.dys`
 - `docs/`: Architecture, language specification, IR specification, ecosystem audit, and ADRs
