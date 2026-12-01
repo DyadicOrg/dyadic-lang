@@ -735,6 +735,9 @@ func (s *runSession) dispatchNodeOp(
 		if n.Op == "pure_call" && n.Symbol == "__index_set" && len(args) >= 3 {
 			return cloneAndIndexSet(args[0], args[1], args[2])
 		}
+		if n.Op == "pure_call" && n.Symbol == "__field_set" && len(args) >= 3 {
+			return cloneAndFieldSet(args[0], asString(args[1]), args[2])
+		}
 		if n.Op == "pure_call" && n.Symbol != "" && n.Symbol != "eval" {
 			return callPureOrBuiltin(s.funcsByID, s.enumsByID, n.Symbol, args, 0)
 		}

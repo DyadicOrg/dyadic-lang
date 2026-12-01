@@ -367,6 +367,15 @@ func evalExpr(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[st
 			for k, v := range binds {
 				local[k] = v
 			}
+			if arm.Guard != nil {
+				gv, err := evalExpr(ctx, sess, g, funcs, enums, *arm.Guard, local, futures, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				if !asBool(gv) {
+					continue
+				}
+			}
 			if len(arm.Stmts) > 0 {
 				val, sig, err := execStmts(ctx, sess, g, funcs, enums, arm.Stmts, local, futures, depth)
 				mergeAssigned(env, local, arm.Stmts, binds)
@@ -420,6 +429,9 @@ func matchPattern(arm ir.IRMatchArm, subj any) (bool, map[string]any) {
 	if arm.LitKind == "bool" {
 		return asBool(subj) == (arm.Pattern == "true"), nil
 	}
+	if arm.LitKind == "" && arm.EnumName == "" && len(arm.Binds) == 0 && arm.Pattern != "" {
+		return true, map[string]any{arm.Pattern: subj}
+	}
 	return asString(subj) == arm.Pattern, nil
 }
 
@@ -459,6 +471,28 @@ func cloneAndIndexSet(colVal, idxVal, newVal any) (any, error) {
 	default:
 		return nil, fmt.Errorf("cannot index-assign value of type %T", colVal)
 	}
+}
+
+func cloneAndFieldSet(target any, field string, newVal any) (any, error) {
+	m, ok := target.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("cannot assign field %q on value of type %T", field, target)
+	}
+	cloned := make(map[string]any, len(m)+1)
+	for k, v := range m {
+		cloned[k] = v
+	}
+	cloned[field] = newVal
+	return cloned, nil
+}
+
+func applyFieldSetInPlace(target any, field string, newVal any) error {
+	m, ok := target.(map[string]any)
+	if !ok {
+		return fmt.Errorf("cannot assign field %q on value of type %T", field, target)
+	}
+	m[field] = newVal
+	return nil
 }
 
 func applyIndexSetInPlace(colVal, idxVal, newVal any) error {
@@ -553,6 +587,30 @@ func execStmts(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[s
 				return nil, sigNone, err
 			}
 			if err := applyIndexSetInPlace(colVal, idxVal, newVal); err != nil {
+				return nil, sigNone, err
+			}
+			last = newVal
+		case "field_assign":
+			if len(st.Args) < 2 {
+				return nil, sigNone, errors.New("field_assign expects (target, value)")
+			}
+			objVal, err := evalExpr(ctx, sess, g, funcs, enums, st.Args[0], local, futures, depth+1)
+			if err != nil {
+				var ce controlErr
+				if errors.As(err, &ce) {
+					return ce.val, ce.sig, nil
+				}
+				return nil, sigNone, err
+			}
+			newVal, err := evalExpr(ctx, sess, g, funcs, enums, st.Args[1], local, futures, depth+1)
+			if err != nil {
+				var ce controlErr
+				if errors.As(err, &ce) {
+					return ce.val, ce.sig, nil
+				}
+				return nil, sigNone, err
+			}
+			if err := applyFieldSetInPlace(objVal, st.IndexName, newVal); err != nil {
 				return nil, sigNone, err
 			}
 			last = newVal
@@ -791,9 +849,10 @@ func callPureOrBuiltinWithCtx(ctx context.Context, sess *runSession, g *ir.IRGra
 			return false, nil
 		}
 		if arr, ok := args[0].([]any); ok {
-			needle := asString(args[1])
+			needleCanon, _ := blackbox.CanonicalString(args[1])
 			for _, x := range arr {
-				if asString(x) == needle {
+				xCanon, _ := blackbox.CanonicalString(x)
+				if xCanon == needleCanon {
 					return true, nil
 				}
 			}

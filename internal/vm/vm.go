@@ -351,6 +351,23 @@ func (b *chunkBuilder) compileStmt(st ir.IRStmt, keepValue bool) error {
 		}
 		return nil
 
+	case "field_assign":
+		if len(st.Args) < 2 {
+			return errors.New("field_assign expects (target, value)")
+		}
+		if err := b.compileExpr(st.Args[0]); err != nil {
+			return err
+		}
+		b.emit(Instr{Op: OpConst, ArgA: b.parent.addConst(st.IndexName)})
+		if err := b.compileExpr(st.Args[1]); err != nil {
+			return err
+		}
+		b.emit(Instr{Op: OpIndexAssign})
+		if keepValue {
+			b.emit(Instr{Op: OpConst, ArgA: b.parent.addConst(nil)})
+		}
+		return nil
+
 	default:
 		if keepValue {
 			b.emit(Instr{Op: OpConst, ArgA: b.parent.addConst(nil)})
@@ -564,9 +581,9 @@ func (b *chunkBuilder) compileExpr(expr ir.IRExpr) error {
 		var endJumps []int
 
 		for _, arm := range expr.Arms {
-			var skipArm int
-			hasCond := arm.Pattern != "_"
-			if hasCond {
+			var skipJumps []int
+			isVarBind := arm.Pattern == "_" || (arm.LitKind == "" && arm.EnumName == "" && len(arm.Binds) == 0 && len(arm.Pattern) > 0 && arm.Pattern[0] >= 'a' && arm.Pattern[0] <= 'z')
+			if !isVarBind {
 				b.emit(Instr{Op: OpLoad, ArgA: subjSlot})
 				patKey := arm.Pattern
 				if arm.EnumName != "" {
@@ -584,7 +601,10 @@ func (b *chunkBuilder) compileExpr(expr ir.IRExpr) error {
 					b.emit(Instr{Op: OpConst, ArgA: b.parent.addConst(litVal)})
 					b.emit(Instr{Op: OpEq})
 				}
-				skipArm = b.emit(Instr{Op: OpJumpIfFalse})
+				skipJumps = append(skipJumps, b.emit(Instr{Op: OpJumpIfFalse}))
+			} else if arm.Pattern != "_" {
+				b.emit(Instr{Op: OpLoad, ArgA: subjSlot})
+				b.emit(Instr{Op: OpStore, ArgA: b.allocSlot(arm.Pattern), SArg: arm.Pattern})
 			}
 
 			binds := arm.Binds
@@ -595,6 +615,13 @@ func (b *chunkBuilder) compileExpr(expr ir.IRExpr) error {
 				b.emit(Instr{Op: OpLoad, ArgA: subjSlot})
 				b.emit(Instr{Op: OpField, SArg: fmt.Sprintf("_arg_%d", bi)})
 				b.emit(Instr{Op: OpStore, ArgA: b.allocSlot(bname), SArg: bname})
+			}
+
+			if arm.Guard != nil {
+				if err := b.compileExpr(*arm.Guard); err != nil {
+					return err
+				}
+				skipJumps = append(skipJumps, b.emit(Instr{Op: OpJumpIfFalse}))
 			}
 
 			if len(arm.Stmts) > 0 {
@@ -609,8 +636,9 @@ func (b *chunkBuilder) compileExpr(expr ir.IRExpr) error {
 				}
 			}
 			endJumps = append(endJumps, b.emit(Instr{Op: OpJump}))
-			if hasCond {
-				b.chunk.Code[skipArm].ArgA = len(b.chunk.Code)
+			skipTarget := len(b.chunk.Code)
+			for _, sj := range skipJumps {
+				b.chunk.Code[sj].ArgA = skipTarget
 			}
 		}
 		b.emit(Instr{Op: OpConst, ArgA: b.parent.addConst(nil)})
@@ -996,6 +1024,16 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 		if len(args) < 2 {
 			return false, nil
 		}
+		if arr, ok := args[0].([]any); ok {
+			needleCanon, _ := blackbox.CanonicalString(args[1])
+			for _, x := range arr {
+				xCanon, _ := blackbox.CanonicalString(x)
+				if xCanon == needleCanon {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
 		return strings.Contains(asString(args[0]), asString(args[1])), nil
 	case "sha256":
 		if len(args) == 0 {
@@ -1157,6 +1195,202 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 			return exists, nil
 		}
 		return false, nil
+	case "float":
+		if len(args) == 0 {
+			return float64(0), nil
+		}
+		return asFloat64(args[0]), nil
+	case "split":
+		if len(args) < 2 {
+			return []any{}, nil
+		}
+		parts := strings.Split(asString(args[0]), asString(args[1]))
+		out := make([]any, len(parts))
+		for i, p := range parts {
+			out[i] = p
+		}
+		return out, nil
+	case "values":
+		if len(args) == 0 {
+			return []any{}, nil
+		}
+		if m, ok := args[0].(map[string]any); ok {
+			ks := make([]string, 0, len(m))
+			for k := range m {
+				ks = append(ks, k)
+			}
+			sort.Strings(ks)
+			out := make([]any, len(ks))
+			for i, k := range ks {
+				out[i] = m[k]
+			}
+			return out, nil
+		}
+		return []any{}, nil
+	case "merge":
+		out := map[string]any{}
+		for _, arg := range args {
+			if m, ok := arg.(map[string]any); ok {
+				for k, v := range m {
+					out[k] = v
+				}
+			}
+		}
+		return out, nil
+	case "concat":
+		var out []any
+		for _, arg := range args {
+			if arr, ok := arg.([]any); ok {
+				out = append(out, arr...)
+			}
+		}
+		if out == nil {
+			return []any{}, nil
+		}
+		return out, nil
+	case "reverse":
+		if len(args) == 0 {
+			return []any{}, nil
+		}
+		if arr, ok := args[0].([]any); ok {
+			out := make([]any, len(arr))
+			for i := range arr {
+				out[i] = arr[len(arr)-1-i]
+			}
+			return out, nil
+		}
+		return []any{}, nil
+	case "sort":
+		if len(args) == 0 {
+			return []any{}, nil
+		}
+		arr, _ := args[0].([]any)
+		out := append([]any(nil), arr...)
+		sort.Slice(out, func(i, j int) bool {
+			return asString(out[i]) < asString(out[j])
+		})
+		return out, nil
+	case "min":
+		if len(args) == 0 {
+			return nil, errors.New("min expects non-empty list")
+		}
+		arr, _ := args[0].([]any)
+		if len(arr) == 0 {
+			return nil, errors.New("min expects non-empty list")
+		}
+		best := arr[0]
+		for _, x := range arr[1:] {
+			if compareValues(x, best) < 0 {
+				best = x
+			}
+		}
+		return best, nil
+	case "max":
+		if len(args) == 0 {
+			return nil, errors.New("max expects non-empty list")
+		}
+		arr, _ := args[0].([]any)
+		if len(arr) == 0 {
+			return nil, errors.New("max expects non-empty list")
+		}
+		best := arr[0]
+		for _, x := range arr[1:] {
+			if compareValues(x, best) > 0 {
+				best = x
+			}
+		}
+		return best, nil
+	case "unique":
+		if len(args) == 0 {
+			return []any{}, nil
+		}
+		arr, _ := args[0].([]any)
+		seen := make(map[string]bool, len(arr))
+		out := make([]any, 0, len(arr))
+		for _, x := range arr {
+			k, err := blackbox.CanonicalString(x)
+			if err != nil {
+				k = asString(x)
+			}
+			if !seen[k] {
+				seen[k] = true
+				out = append(out, x)
+			}
+		}
+		return out, nil
+	case "json_encode":
+		if len(args) == 0 {
+			return "null", nil
+		}
+		raw, err := json.Marshal(args[0])
+		if err != nil {
+			return nil, err
+		}
+		return string(raw), nil
+	case "json_decode":
+		if len(args) == 0 {
+			return nil, nil
+		}
+		var out any
+		dec := json.NewDecoder(strings.NewReader(asString(args[0])))
+		dec.UseNumber()
+		if err := dec.Decode(&out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	case "any":
+		if len(args) < 2 {
+			return nil, errors.New("any expects (list, fn)")
+		}
+		cl, ok := args[1].(ClosureVal)
+		if !ok {
+			return nil, errors.New("any expects closure")
+		}
+		items, _ := args[0].([]any)
+		for _, x := range items {
+			v, err := runChunk(bm, cl.ChunkName, []any{x}, cl.Captured, steps, maxSteps)
+			if err != nil {
+				return nil, err
+			}
+			if asBool(v) {
+				return true, nil
+			}
+		}
+		return false, nil
+	case "all":
+		if len(args) < 2 {
+			return nil, errors.New("all expects (list, fn)")
+		}
+		cl, ok := args[1].(ClosureVal)
+		if !ok {
+			return nil, errors.New("all expects closure")
+		}
+		items, _ := args[0].([]any)
+		for _, x := range items {
+			v, err := runChunk(bm, cl.ChunkName, []any{x}, cl.Captured, steps, maxSteps)
+			if err != nil {
+				return nil, err
+			}
+			if !asBool(v) {
+				return false, nil
+			}
+		}
+		return true, nil
+	case "assert":
+		if len(args) == 0 || !asBool(args[0]) {
+			return nil, errors.New("assertion failed")
+		}
+		return nil, nil
+	case "assert_eq":
+		if len(args) < 2 {
+			return nil, errors.New("assert_eq expects 2 arguments")
+		}
+		lj, _ := blackbox.CanonicalString(args[0])
+		rj, _ := blackbox.CanonicalString(args[1])
+		if lj != rj {
+			return nil, fmt.Errorf("assertion failed: got %s, want %s", lj, rj)
+		}
+		return nil, nil
 	}
 	if _, ok := bm.Chunks[name]; !ok {
 		if dot := strings.LastIndexByte(name, '.'); dot > 0 {

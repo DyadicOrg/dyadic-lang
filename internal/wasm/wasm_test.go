@@ -326,3 +326,150 @@ pub fn list_break_continue() -> Int {
 		}
 	}
 }
+
+func TestWasmStructsListsEnumsMatchGuardsTryAndInterpStrings(t *testing.T) {
+	src := `module demo.wasmfull
+
+pub enum Option<T> {
+  Some(T),
+  None,
+}
+
+pub enum Result<T, E> {
+  Ok(T),
+  Err(E),
+}
+
+pub type Point = {
+  x: Int,
+  y: Int,
+}
+
+pub fn safe_guards(d: Int) -> Int {
+  let ok1 = d != 0 && (100 / d) > 5
+  let ok2 = d == 0 || (100 / d) > 0
+  if ok1 && ok2 {
+    1
+  } else if ok2 {
+    2
+  } else {
+    0
+  }
+}
+
+pub fn struct_and_interp(dx: Int) -> Str {
+  let p = Point { x: 3, y: 4 }
+  p.x += dx
+  p.y = p.y * 2
+  let ok = p.x > p.y
+  "point=(${p.x},${p.y}) ok=${ok}"
+}
+
+pub fn list_range_ops() -> Int {
+  let xs = [10, 20]
+  xs[1] = 25
+  xs = push(xs, 35)
+  let total = len(xs) * 100
+  for x in xs {
+    total += x
+  }
+  let r = 1..=4
+  for n in r {
+    total += n
+  }
+  total
+}
+
+fn half_even(n: Int) -> Result<Int, Str> {
+  if n % 2 != 0 {
+    return Result.Err("odd")
+  }
+  Result.Ok(n / 2)
+}
+
+fn sum_halves(a: Int, b: Int) -> Result<Int, Str> {
+  let x = half_even(a)?
+  let y = half_even(b)?
+  Result.Ok(x + y)
+}
+
+pub fn eval_try_and_match(a: Int, b: Int) -> Int {
+  let res = sum_halves(a, b)
+  match res {
+    Ok(v) when v > 10 => v * 10,
+    Ok(v) => v,
+    Err(_) => -1,
+  }
+}
+`
+	mf, err := parser.ParseFile("wasm_full.dy", project.KindSource, src)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	prog, err := types.Check(nil, []*ast.ModuleFile{mf})
+	if err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	mod, err := ir.Compile(prog)
+	if err != nil {
+		t.Fatalf("compile IR: %v", err)
+	}
+	wasmBytes, _, err := Compile(mod)
+	if err != nil {
+		t.Fatalf("compile wasm: %v", err)
+	}
+	nodeExe, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not present on PATH to instantiate .wasm binary")
+	}
+	wasmPath := filepath.Join(t.TempDir(), "wasmfull.wasm")
+	if err := os.WriteFile(wasmPath, wasmBytes, 0o644); err != nil {
+		t.Fatalf("write wasm: %v", err)
+	}
+
+	script := `const fs = require("fs");
+(async () => {
+  const bytes = fs.readFileSync(process.argv[1]);
+  const { instance } = await WebAssembly.instantiate(bytes);
+  const dec = new TextDecoder();
+  function readStr(fat) {
+    const u = BigInt.asUintN(64, fat);
+    const ptr = Number(u >> 32n);
+    const len = Number(u & 0xffffffffn);
+    return dec.decode(new Uint8Array(instance.exports.memory.buffer, ptr, len));
+  }
+  console.log(JSON.stringify({
+    guard0: instance.exports.safe_guards(0n).toString(),
+    guard10: instance.exports.safe_guards(10n).toString(),
+    guard50: instance.exports.safe_guards(50n).toString(),
+    interp10: readStr(instance.exports.struct_and_interp(10n)),
+    listOps: instance.exports.list_range_ops().toString(),
+    tryBig: instance.exports.eval_try_and_match(12n, 16n).toString(),
+    trySmall: instance.exports.eval_try_and_match(4n, 6n).toString(),
+    tryErr: instance.exports.eval_try_and_match(4n, 7n).toString(),
+  }));
+})();`
+	out, err := exec.Command(nodeExe, "-e", script, wasmPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node full wasm feature execution failed: %v\n%s", err, string(out))
+	}
+	got := string(out)
+	// list_range_ops: 3*100 + (10+25+35) + (1+2+3+4) = 380
+	// eval_try_and_match(12, 16): 6 + 8 = 14 (>10) -> 140
+	// eval_try_and_match(4, 6): 2 + 3 = 5 -> 5
+	// eval_try_and_match(4, 7): Err -> -1
+	for _, want := range []string{
+		`"guard0":"2"`,
+		`"guard10":"1"`,
+		`"guard50":"2"`,
+		`"interp10":"point=(13,8) ok=true"`,
+		`"listOps":"380"`,
+		`"tryBig":"140"`,
+		`"trySmall":"5"`,
+		`"tryErr":"-1"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %s in wasm output, got: %s", want, got)
+		}
+	}
+}
