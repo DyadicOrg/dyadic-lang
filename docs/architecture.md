@@ -33,8 +33,9 @@
   - Wave scheduler          reuse preserved nodes, halt external mutations
   - Ratchet leases
   - Budget ledger
-  - Wasm structs/lists/enums/match/? + linear heap
-  - Self-hosted std.compiler executable IR emitter
+  - Wasm structs/lists/enums/match/?/contains/slice + linear heap
+  - Self-hosted std.compiler executable IR emitter (types, enums, loops, match, pipelines)
+  - IR-first REPL and workspace LSP (local/struct/enum hover, definition, dot-completions)
   - Black Box Ed25519 chain -> dyadic.blackbox.bundle/1 + EvidenceBundle
 ```
 

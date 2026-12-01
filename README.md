@@ -98,8 +98,8 @@ dyadic matrix-check examples/hello
 - `dyadic export-pog <path-or-.dyc>`: Export DAG to `/v1/pog` plan JSON (or POST live with `--submit <url> --token <bearer>`)
 - `dyadic matrix-check <path-or-.dyc>`: Report compatibility with pure deterministic Matrix (`.dm`)
 - `dyadic matrix-export <path-or-.dyc>`: Export pure Matrix-compatible functions as `.dm` source (`-o` or stdout)
-- `dyadic lsp`: Run workspace-aware stdio JSON-RPC Language Server (`publishDiagnostics`, `documentSymbol`, `definition`, `completion`, `hover`, including dotted `mod.fn` lookup)
-- `dyadic repl`: Interactive session with `:type`, `:ir`, `:bc`, `:reset`, and `std.*` imports
+- `dyadic lsp`: Run workspace-aware stdio JSON-RPC Language Server (`publishDiagnostics`, `documentSymbol`, `definition`, `completion`, `hover`, including dotted `mod.fn`, struct/enum/local navigation, and dot-completions)
+- `dyadic repl`: IR-first interactive session with `:type`, `:ir`, `:bc`, `:reset`, and `std.*` imports
 - `dyadic fmt <path>`: Comment-preserving canonical formatter (`--check`)
 - `dyadic init <dir>`: Scaffold `dyadic.toml`, `dyadic.lock`, and `src/main.dy`
 
@@ -111,7 +111,7 @@ dyadic matrix-check examples/hello
 - `internal/types/`: Static type, purity, module/visibility, exhaustive `match` (with guards), capability attenuation, speculation, and taint checker (including `Tainted<Str>` interpolation flow)
 - `internal/ir/`: `dyadic.ir/1` DAG compiler, `OptimizeModule` IR optimizer (`--opt`), topological sort, content hashes, `.dyc` codec
 - `internal/vm/`: `dyadic.bc/1` bytecode compiler, step-bounded stack VM, and disassembler
-- `internal/wasm/`: Direct binary WebAssembly 1.0 (`.wasm`) compiler backend (`Int`, `Float`, bounded loops, linear memory `Str`, structs, lists, enums, `match`, `?`, short-circuit boolean logic)
+- `internal/wasm/`: Direct binary WebAssembly 1.0 (`.wasm`) compiler backend (`Int`, `Float`, bounded loops, linear memory `Str`, structs, lists, enums, `match`, `?`, `contains`, `slice`, `starts_with`, `ends_with`, `sum`, `min`, `max`, `reverse`, short-circuit boolean logic)
 - `internal/blackbox/`: RFC 8785 canonical JSON, salted commitments, Ed25519 checkpoint signer and verifier
 - `internal/runtime/`: Concurrent wave scheduler, Ratchet single-use leases, budget tracker, scoped memory, durable idempotency ledger, atomic `workspace.patch`, fallback/free-only routing, sandboxed host adapters, and `test` runner
 - `internal/replay/`: Selective replay planner and guarded re-executor

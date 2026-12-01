@@ -21,9 +21,9 @@
 
 `ir.OptimizeModule` performs semantic-preserving IR-to-IR optimization on `dyadic.ir/1` before backend lowering (`vm`, `wasm`, `.dyc` serialization, or runtime execution):
 
-1. Folds constant arithmetic, comparison, boolean, unary, and string concatenation expressions.
-2. Simplifies algebraic identities (`x + 0`, `x * 1`, `x * 0`, `true && x`, `false || x`).
-3. Prunes constant `if true`/`if false` dead branches, `while false` loops, and unreachable statements after `return`, `break`, or `continue`.
+1. Folds constant arithmetic, comparison, boolean, unary (`!!x`, `--x`), and string concatenation expressions.
+2. Simplifies algebraic identities (`x + 0`, `x * 1`, `x * 0`, `true && x`, `x && true`, `false || x`, `x || false`).
+3. Prunes constant `if true`/`if false` branches (flattening single- and multi-statement blocks), `while false` loops, unreachable post-return statements, false `match` guards, and constant-literal `match` expressions.
 4. Trims unreachable pure DAG nodes (`const`, `pure_call`) while preserving effectful nodes and synchronized `ContentHash` / `ReviewSHA256` digests.
 
 ## Operation DAG Nodes (`IRNode`)

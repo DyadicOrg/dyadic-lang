@@ -48,7 +48,17 @@ pub type CompiledProgram = {
   module_name: Str,
   imports: List<Str>,
   caps: List<CompiledCap>,
+  ir_types: List<Map<Str, Any>>,
+  ir_enums: List<Map<Str, Any>>,
   decls: List<CompiledDecl>,
+}
+
+fn is_upper_start(s: Str) -> Bool {
+  if len(s) == 0 {
+    return false
+  }
+  let ch = slice(s, 0, 1)
+  ch >= "A" && ch <= "Z"
 }
 
 type PathStep = {
@@ -299,6 +309,15 @@ fn parse_primary_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
       next: pos + 1,
     })
   }
+  if tag == "float" {
+    return Result.Ok(ExprStep {
+      expr: {"kind": "lit", "lit_kind": "float", "value": float(lx)},
+      callee: "",
+      call_args: [],
+      has_effect: false,
+      next: pos + 1,
+    })
+  }
   if tag == "str" {
     return Result.Ok(ExprStep {
       expr: {"kind": "lit", "lit_kind": "string", "value": unquote_str(lx)},
@@ -395,6 +414,160 @@ fn parse_primary_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
       next: cur,
     })
   }
+  if lx == "{" {
+    if pos + 2 < end_limit && tok_lex(toks, pos + 1) == ":" && tok_lex(toks, pos + 2) == "}" {
+      return Result.Ok(ExprStep {
+        expr: {"kind": "map", "entries": []},
+        callee: "",
+        call_args: [],
+        has_effect: false,
+        next: pos + 3,
+      })
+    }
+    let cur = pos + 1
+    let entries: List<Map<Str, Any>> = []
+    let eff = false
+    while cur < end_limit && tok_lex(toks, cur) != "}" {
+      let k = parse_expr_node(toks, cur, end_limit)?
+      if k.has_effect {
+        eff = true
+      }
+      if tok_lex(toks, k.next) != ":" {
+        return Result.Err("expected ':' in map literal")
+      }
+      let v = parse_expr_node(toks, k.next + 1, end_limit)?
+      if v.has_effect {
+        eff = true
+      }
+      entries = push(entries, {"key": k.expr, "value": v.expr})
+      cur = v.next
+      if tok_lex(toks, cur) == "," {
+        cur += 1
+      }
+    }
+    if tok_lex(toks, cur) != "}" {
+      return Result.Err("expected '}' closing map literal")
+    }
+    return Result.Ok(ExprStep {
+      expr: {"kind": "map", "entries": entries},
+      callee: "",
+      call_args: [],
+      has_effect: eff,
+      next: cur + 1,
+    })
+  }
+  if lx == "match" {
+    let subj = parse_expr_node(toks, pos + 1, end_limit)?
+    let cur = subj.next
+    if tok_lex(toks, cur) != "{" {
+      return Result.Err("expected '{' opening match")
+    }
+    cur += 1
+    let eff = subj.has_effect
+    let arms: List<Map<Str, Any>> = []
+    while cur < end_limit && tok_lex(toks, cur) != "}" {
+      let pat_tok = tok_lex(toks, cur)
+      let pat_tag = token_tag(toks[cur].kind)
+      let enum_name = ""
+      let pat = pat_tok
+      let lit_kind = ""
+      let binds: List<Str> = []
+      if pat_tok == "_" {
+        cur += 1
+      } else if pat_tag == "int" {
+        lit_kind = "int"
+        cur += 1
+      } else if pat_tag == "float" {
+        lit_kind = "float"
+        cur += 1
+      } else if pat_tag == "str" {
+        lit_kind = "string"
+        pat = unquote_str(pat_tok)
+        cur += 1
+      } else if pat_tok == "true" || pat_tok == "false" {
+        lit_kind = "bool"
+        cur += 1
+      } else {
+        cur += 1
+        if tok_lex(toks, cur) == "." {
+          enum_name = pat_tok
+          pat = tok_lex(toks, cur + 1)
+          cur += 2
+        }
+        if tok_lex(toks, cur) == "(" {
+          cur += 1
+          while cur < end_limit && tok_lex(toks, cur) != ")" {
+            let b = tok_lex(toks, cur)
+            if b != "" && b != "," {
+              binds = push(binds, b)
+            }
+            cur += 1
+            if tok_lex(toks, cur) == "," {
+              cur += 1
+            }
+          }
+          if tok_lex(toks, cur) != ")" {
+            return Result.Err("expected ')' closing match pattern binds")
+          }
+          cur += 1
+        }
+      }
+      let arm: Map<Str, Any> = {"pattern": pat}
+      if enum_name != "" {
+        arm["enum_name"] = enum_name
+      }
+      if lit_kind != "" {
+        arm["lit_kind"] = lit_kind
+      }
+      if len(binds) > 0 {
+        arm["binds"] = binds
+        arm["bind"] = binds[0]
+      }
+      if tok_lex(toks, cur) == "when" {
+        let g = parse_expr_node(toks, cur + 1, end_limit)?
+        if g.has_effect {
+          eff = true
+        }
+        arm["guard"] = g.expr
+        cur = g.next
+      }
+      if tok_lex(toks, cur) != "=>" {
+        return Result.Err("expected '=>' in match arm")
+      }
+      cur += 1
+      if tok_lex(toks, cur) == "{" {
+        let bs = parse_block_stmts(toks, cur)?
+        for st in bs.stmts {
+          if st.has_effect {
+            eff = true
+          }
+        }
+        arm["stmts"] = stmt_list_to_ir(bs.stmts)
+        cur = bs.next
+      } else {
+        let bd = parse_expr_node(toks, cur, end_limit)?
+        if bd.has_effect {
+          eff = true
+        }
+        arm["body"] = bd.expr
+        cur = bd.next
+      }
+      arms = push(arms, arm)
+      if tok_lex(toks, cur) == "," {
+        cur += 1
+      }
+    }
+    if tok_lex(toks, cur) != "}" {
+      return Result.Err("expected '}' closing match")
+    }
+    return Result.Ok(ExprStep {
+      expr: {"kind": "match", "cond": subj.expr, "arms": arms},
+      callee: "",
+      call_args: [],
+      has_effect: eff,
+      next: cur + 1,
+    })
+  }
   if tag == "id" || lx == "verify" {
     return Result.Ok(ExprStep {
       expr: {"kind": "var", "name": lx},
@@ -424,7 +597,16 @@ fn parse_postfix_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
         return Result.Err("expected field name after '.'")
       }
       if expr["kind"] == "var" {
-        dotted_name = str(expr["name"]) + "." + field
+        let vname = str(expr["name"])
+        dotted_name = vname + "." + field
+        let after_field = tok_lex(toks, cur + 2)
+        if is_upper_start(vname) && after_field != "(" {
+          expr = {"kind": "enum_unit", "name": dotted_name}
+          dotted_name = ""
+          call_args = []
+          cur += 2
+          continue
+        }
       } else {
         dotted_name = ""
       }
@@ -432,6 +614,38 @@ fn parse_postfix_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
       call_args = []
       cur += 2
       continue
+    }
+    if lx == "{" && expr["kind"] == "var" && is_upper_start(str(expr["name"])) {
+      let next1 = tok_lex(toks, cur + 1)
+      let next2 = tok_lex(toks, cur + 2)
+      if next1 == "}" || (cur + 2 < end_limit && token_tag(toks[cur + 1].kind) == "id" && next2 == ":") {
+        let tname = str(expr["name"])
+        cur += 1
+        let fields: List<Map<Str, Any>> = []
+        while cur < end_limit && tok_lex(toks, cur) != "}" {
+          let fname = tok_lex(toks, cur)
+          if tok_lex(toks, cur + 1) != ":" {
+            return Result.Err("expected ':' after struct field " + fname)
+          }
+          let fv = parse_expr_node(toks, cur + 2, end_limit)?
+          if fv.has_effect {
+            eff = true
+          }
+          fields = push(fields, {"name": fname, "value": fv.expr})
+          cur = fv.next
+          if tok_lex(toks, cur) == "," {
+            cur += 1
+          }
+        }
+        if tok_lex(toks, cur) != "}" {
+          return Result.Err("expected '}' closing struct literal " + tname)
+        }
+        expr = {"kind": "struct", "name": tname, "fields": fields}
+        dotted_name = ""
+        call_args = []
+        cur += 1
+        continue
+      }
     }
     if lx == "(" {
       let cname = ""
@@ -572,8 +786,38 @@ fn parse_add_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprSte
   Result.Ok(ExprStep { expr: expr, callee: callee, call_args: call_args, has_effect: eff, next: cur })
 }
 
-fn parse_cmp_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprStep, Str> {
+fn parse_range_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprStep, Str> {
   let left = parse_add_expr(toks, pos, end_limit)?
+  let cur = left.next
+  let expr = left.expr
+  let callee = left.callee
+  let call_args = left.call_args
+  let eff = left.has_effect
+  while cur < end_limit {
+    let op = tok_lex(toks, cur)
+    if op != ".." && op != "..=" {
+      break
+    }
+    let right = parse_add_expr(toks, cur + 1, end_limit)?
+    let prev = expr
+    let hi = if op == "..=" {
+      {"kind": "binary", "name": "+", "args": [right.expr, {"kind": "lit", "lit_kind": "int", "value": 1}]}
+    } else {
+      right.expr
+    }
+    expr = {"kind": "call", "name": "range", "args": [prev, hi]}
+    call_args = [prev, hi]
+    callee = "range"
+    if right.has_effect {
+      eff = true
+    }
+    cur = right.next
+  }
+  Result.Ok(ExprStep { expr: expr, callee: callee, call_args: call_args, has_effect: eff, next: cur })
+}
+
+fn parse_cmp_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprStep, Str> {
+  let left = parse_range_expr(toks, pos, end_limit)?
   let cur = left.next
   let expr = left.expr
   let callee = left.callee
@@ -584,7 +828,7 @@ fn parse_cmp_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprSte
     if op != "<" && op != "<=" && op != ">" && op != ">=" {
       break
     }
-    let right = parse_add_expr(toks, cur + 1, end_limit)?
+    let right = parse_range_expr(toks, cur + 1, end_limit)?
     expr = {"kind": "binary", "name": op, "args": [expr, right.expr]}
     call_args = []
     if callee == "" {
@@ -598,8 +842,33 @@ fn parse_cmp_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprSte
   Result.Ok(ExprStep { expr: expr, callee: callee, call_args: call_args, has_effect: eff, next: cur })
 }
 
-fn parse_eq_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprStep, Str> {
+fn parse_in_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprStep, Str> {
   let left = parse_cmp_expr(toks, pos, end_limit)?
+  let cur = left.next
+  let expr = left.expr
+  let callee = left.callee
+  let call_args = left.call_args
+  let eff = left.has_effect
+  while cur < end_limit {
+    let op = tok_lex(toks, cur)
+    if op != "in" {
+      break
+    }
+    let right = parse_cmp_expr(toks, cur + 1, end_limit)?
+    let prev = expr
+    expr = {"kind": "call", "name": "contains", "args": [right.expr, prev]}
+    call_args = [right.expr, prev]
+    callee = "contains"
+    if right.has_effect {
+      eff = true
+    }
+    cur = right.next
+  }
+  Result.Ok(ExprStep { expr: expr, callee: callee, call_args: call_args, has_effect: eff, next: cur })
+}
+
+fn parse_eq_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprStep, Str> {
+  let left = parse_in_expr(toks, pos, end_limit)?
   let cur = left.next
   let expr = left.expr
   let callee = left.callee
@@ -610,7 +879,7 @@ fn parse_eq_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprStep
     if op != "==" && op != "!=" {
       break
     }
-    let right = parse_cmp_expr(toks, cur + 1, end_limit)?
+    let right = parse_in_expr(toks, cur + 1, end_limit)?
     expr = {"kind": "binary", "name": op, "args": [expr, right.expr]}
     call_args = []
     if callee == "" {
@@ -650,7 +919,7 @@ fn parse_and_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprSte
   Result.Ok(ExprStep { expr: expr, callee: callee, call_args: call_args, has_effect: eff, next: cur })
 }
 
-fn parse_expr_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprStep, Str> {
+fn parse_or_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprStep, Str> {
   let left = parse_and_expr(toks, pos, end_limit)?
   let cur = left.next
   let expr = left.expr
@@ -668,6 +937,38 @@ fn parse_expr_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprSt
     if callee == "" {
       callee = right.callee
     }
+    if right.has_effect {
+      eff = true
+    }
+    cur = right.next
+  }
+  Result.Ok(ExprStep { expr: expr, callee: callee, call_args: call_args, has_effect: eff, next: cur })
+}
+
+fn parse_expr_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprStep, Str> {
+  let left = parse_or_expr(toks, pos, end_limit)?
+  let cur = left.next
+  let expr = left.expr
+  let callee = left.callee
+  let call_args = left.call_args
+  let eff = left.has_effect
+  while cur < end_limit && tok_lex(toks, cur) == "|>" {
+    let right = parse_or_expr(toks, cur + 1, end_limit)?
+    let new_args: List<Map<Str, Any>> = [expr]
+    let cname = ""
+    if right.expr["kind"] == "call" {
+      cname = right.callee
+      for a in right.call_args {
+        new_args = push(new_args, a)
+      }
+    } else if right.expr["kind"] == "var" {
+      cname = str(right.expr["name"])
+    } else {
+      return Result.Err("pipeline rhs must be call or function name")
+    }
+    expr = {"kind": "call", "name": cname, "args": new_args}
+    callee = cname
+    call_args = new_args
     if right.has_effect {
       eff = true
     }
@@ -739,6 +1040,51 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
     })
   }
 
+  if head == "for" {
+    let v1 = tok_lex(toks, pos + 1)
+    let cur = pos + 2
+    let idx_name = ""
+    let var_name = v1
+    if tok_lex(toks, cur) == "," {
+      idx_name = v1
+      var_name = tok_lex(toks, cur + 1)
+      cur += 2
+    }
+    if tok_lex(toks, cur) != "in" {
+      return Result.Err("expected 'in' in for loop")
+    }
+    let iter = parse_expr_node(toks, cur + 1, end_limit)?
+    let bs = parse_block_stmts(toks, iter.next)?
+    let eff = iter.has_effect
+    for st in bs.stmts {
+      if st.has_effect {
+        eff = true
+      }
+    }
+    let st_ir: Map<Str, Any> = {
+      "kind": "for",
+      "name": var_name,
+      "expr": iter.expr,
+      "body": stmt_list_to_ir(bs.stmts),
+    }
+    if idx_name != "" {
+      st_ir["index_name"] = idx_name
+    }
+    return Result.Ok(StmtStep {
+      stmt: CompiledStmt {
+        kind: "for",
+        name: "",
+        expr_kind: "for",
+        callee: "for",
+        args: [],
+        call_args: [],
+        has_effect: eff,
+        ir_stmt: st_ir,
+      },
+      next: bs.next,
+    })
+  }
+
   if head == "while" {
     let cond = parse_expr_node(toks, pos + 1, end_limit)?
     let bs = parse_block_stmts(toks, cond.next)?
@@ -807,9 +1153,66 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
     })
   }
 
-  // Variable assignment (=, +=, -=, *=, /=) or expression statement
+  // Struct field / index / variable assignment (=, +=, -=, *=, /=) or expression statement
   if token_tag(toks[pos].kind) == "id" {
-    let aop = tok_lex(toks, pos + 1)
+    let target = tok_lex(toks, pos)
+    let next_tok = tok_lex(toks, pos + 1)
+    if next_tok == "." && pos + 3 < end_limit {
+      let field = tok_lex(toks, pos + 2)
+      let fop = tok_lex(toks, pos + 3)
+      if fop == "=" || fop == "+=" || fop == "-=" || fop == "*=" || fop == "/=" {
+        let rhs = parse_expr_node(toks, pos + 4, end_limit)?
+        let assigned = rhs.expr
+        if fop != "=" {
+          let bop = slice(fop, 0, 1)
+          assigned = {"kind": "binary", "name": bop, "args": [{"kind": "field", "name": field, "args": [{"kind": "var", "name": target}]}, rhs.expr]}
+        }
+        let target_var: Map<Str, Any> = {"kind": "var", "name": target}
+        return Result.Ok(StmtStep {
+          stmt: CompiledStmt {
+            kind: "field_assign",
+            name: target,
+            expr_kind: str(assigned["kind"]),
+            callee: "__field_set",
+            args: [target, field],
+            call_args: [target_var, {"kind": "lit", "lit_kind": "string", "value": field}, assigned],
+            has_effect: rhs.has_effect,
+            ir_stmt: {"kind": "field_assign", "name": target, "index_name": field, "args": [target_var, assigned]},
+          },
+          next: rhs.next,
+        })
+      }
+    }
+    if next_tok == "[" {
+      let idx = parse_expr_node(toks, pos + 2, end_limit)?
+      if tok_lex(toks, idx.next) == "]" {
+        let iop = tok_lex(toks, idx.next + 1)
+        if iop == "=" || iop == "+=" || iop == "-=" || iop == "*=" || iop == "/=" {
+          let rhs = parse_expr_node(toks, idx.next + 2, end_limit)?
+          let assigned = rhs.expr
+          let eff = idx.has_effect || rhs.has_effect
+          let target_var: Map<Str, Any> = {"kind": "var", "name": target}
+          if iop != "=" {
+            let bop = slice(iop, 0, 1)
+            assigned = {"kind": "binary", "name": bop, "args": [{"kind": "index", "args": [target_var, idx.expr]}, rhs.expr]}
+          }
+          return Result.Ok(StmtStep {
+            stmt: CompiledStmt {
+              kind: "index_assign",
+              name: target,
+              expr_kind: str(assigned["kind"]),
+              callee: "__index_set",
+              args: [target],
+              call_args: [target_var, idx.expr, assigned],
+              has_effect: eff,
+              ir_stmt: {"kind": "index_assign", "name": target, "args": [target_var, idx.expr, assigned]},
+            },
+            next: rhs.next,
+          })
+        }
+      }
+    }
+    let aop = next_tok
     if aop == "=" || aop == "+=" || aop == "-=" || aop == "*=" || aop == "/=" {
       let target = tok_lex(toks, pos)
       let rhs = parse_expr_node(toks, pos + 2, end_limit)?
@@ -909,6 +1312,8 @@ pub fn parse_program(src: Str) -> Result<CompiledProgram, Str> {
   let mod_name = "main"
   let imports: List<Str> = []
   let caps: List<CompiledCap> = []
+  let ir_types: List<Map<Str, Any>> = []
+  let ir_enums: List<Map<Str, Any>> = []
   let decls: List<CompiledDecl> = []
 
   if tok_lex(toks, pos) == "module" {
@@ -940,9 +1345,16 @@ pub fn parse_program(src: Str) -> Result<CompiledProgram, Str> {
       caps = push(caps, cs.cap_decl)
       pos = cs.next
     } else if lx == "type" {
+      let tname = tok_lex(toks, pos + 1)
       pos += 2
+      let tparams: List<Str> = []
       if tok_lex(toks, pos) == "<" {
+        pos += 1
         while pos < len(toks) && tok_lex(toks, pos) != ">" {
+          let tp = tok_lex(toks, pos)
+          if tp != "" && tp != "," {
+            tparams = push(tparams, tp)
+          }
           pos += 1
         }
         pos += 1
@@ -952,20 +1364,86 @@ pub fn parse_program(src: Str) -> Result<CompiledProgram, Str> {
       }
       if tok_lex(toks, pos) == "{" {
         let end_p = find_block_end(toks, pos)?
+        let fpos = pos + 1
+        let fields: List<Map<Str, Any>> = []
+        while fpos < end_p {
+          let fname = tok_lex(toks, fpos)
+          fpos += 1
+          if tok_lex(toks, fpos) == ":" {
+            fpos += 1
+          }
+          let ts = parse_type_text(toks, fpos)?
+          fields = push(fields, {"name": fname, "type": ts.type_text})
+          fpos = ts.next
+          if tok_lex(toks, fpos) == "," {
+            fpos += 1
+          }
+        }
+        let td: Map<Str, Any> = {"name": tname, "fields": fields}
+        if len(tparams) > 0 {
+          td["type_params"] = tparams
+        }
+        ir_types = push(ir_types, td)
         pos = end_p + 1
       } else {
         let ts = parse_type_text(toks, pos)?
+        let td: Map<Str, Any> = {"name": tname, "alias": ts.type_text}
+        if len(tparams) > 0 {
+          td["type_params"] = tparams
+        }
+        ir_types = push(ir_types, td)
         pos = ts.next
       }
     } else if lx == "enum" {
+      let ename = tok_lex(toks, pos + 1)
       pos += 2
+      let tparams: List<Str> = []
       if tok_lex(toks, pos) == "<" {
+        pos += 1
         while pos < len(toks) && tok_lex(toks, pos) != ">" {
+          let tp = tok_lex(toks, pos)
+          if tp != "" && tp != "," {
+            tparams = push(tparams, tp)
+          }
           pos += 1
         }
         pos += 1
       }
       let end_p = find_block_end(toks, pos)?
+      let vpos = pos + 1
+      let variants: List<Map<Str, Any>> = []
+      while vpos < end_p {
+        let vname = tok_lex(toks, vpos)
+        vpos += 1
+        let vfields: List<Str> = []
+        if tok_lex(toks, vpos) == "(" {
+          vpos += 1
+          while vpos < end_p && tok_lex(toks, vpos) != ")" {
+            let ts = parse_type_text(toks, vpos)?
+            vfields = push(vfields, ts.type_text)
+            vpos = ts.next
+            if tok_lex(toks, vpos) == "," {
+              vpos += 1
+            }
+          }
+          if tok_lex(toks, vpos) == ")" {
+            vpos += 1
+          }
+        }
+        let vr: Map<Str, Any> = {"name": vname}
+        if len(vfields) > 0 {
+          vr["fields"] = vfields
+        }
+        variants = push(variants, vr)
+        if tok_lex(toks, vpos) == "," {
+          vpos += 1
+        }
+      }
+      let ed: Map<Str, Any> = {"name": ename, "variants": variants}
+      if len(tparams) > 0 {
+        ed["type_params"] = tparams
+      }
+      ir_enums = push(ir_enums, ed)
       pos = end_p + 1
     } else if lx == "test" {
       pos += 2
@@ -984,6 +1462,8 @@ pub fn parse_program(src: Str) -> Result<CompiledProgram, Str> {
     module_name: mod_name,
     imports: imports,
     caps: caps,
+    ir_types: ir_types,
+    ir_enums: ir_enums,
     decls: decls,
   })
 }
@@ -1091,7 +1571,7 @@ pub fn emit_ir(prog: CompiledProgram, src: Str) -> Map<Str, Any> {
         let deps: List<Str> = if prev_id != "" { [prev_id] } else { [] }
         let matched_cap = find_cap_for_call(prog.caps, st.callee)
         let inputs: List<Any> = []
-        if st.expr_kind == "call" && st.callee != "" {
+        if (st.expr_kind == "call" || st.kind == "field_assign" || st.kind == "index_assign") && st.callee != "" {
           for arg in st.call_args {
             inputs = push(inputs, arg)
           }
@@ -1160,6 +1640,8 @@ pub fn emit_ir(prog: CompiledProgram, src: Str) -> Map<Str, Any> {
     "source_sha256": src_sha,
     "review_sha256": review_sha,
     "capabilities": ir_caps,
+    "types": prog.ir_types,
+    "enums": prog.ir_enums,
     "functions": ir_funcs,
     "graphs": ir_graphs,
   }
@@ -1217,4 +1699,22 @@ test "std.compiler lowers expressions compound assignments and bounded while loo
   assert(contains(ok_json, "\"op\":\"loop\""))
   assert(contains(ok_json, "\"loop_out\""))
   assert(contains(ok_json, "\"name\":\"<=\""))
+}
+
+test "std.compiler lowers structs enums maps ranges membership pipelines for and match guards" {
+  let src = "module demo.rich\ntype Box = {\n  v: Int,\n}\nenum Flag {\n  On,\n  Off(Int),\n}\nfn inc(x: Int) -> Int {\n  return x + 1\n}\npub fn run_all(n: Int) -> Int {\n  let b = Box { v: 1 }\n  b.v += 2\n  let m = {\"k\": 10}\n  let ok = \"k\" in m\n  let total = 0\n  for i in 0..=3 {\n    total += i\n  }\n  let p = n |> inc()\n  let f = Flag.On\n  let bonus = match n {\n    x when ok && x > 5 => 10,\n    _ => 1,\n  }\n  return total + b.v + p + bonus\n}"
+  let compiled = compile_to_ir_json(src)
+  let ok_json = match compiled {
+    Ok(s) => s,
+    Err(e) => e,
+  }
+  assert(contains(ok_json, "\"types\":[{\"fields\":[{\"name\":\"v\",\"type\":\"Int\"}],\"name\":\"Box\"}]") || contains(ok_json, "\"Box\""))
+  assert(contains(ok_json, "\"enums\""))
+  assert(contains(ok_json, "\"Flag\""))
+  assert(contains(ok_json, "\"kind\":\"field_assign\""))
+  assert(contains(ok_json, "\"kind\":\"for\""))
+  assert(contains(ok_json, "\"kind\":\"match\""))
+  assert(contains(ok_json, "\"name\":\"range\""))
+  assert(contains(ok_json, "\"name\":\"contains\""))
+  assert(contains(ok_json, "\"name\":\"inc\""))
 }

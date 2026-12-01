@@ -4,6 +4,7 @@ pub enum TokenKind {
   Keyword,
   Ident,
   IntLit,
+  FloatLit,
   StrLit,
   Op,
   Punct,
@@ -90,7 +91,7 @@ fn scan_string_end(src: Str, i: Int) -> Int {
 }
 
 fn is_two_char_op(two: Str) -> Bool {
-  two == "->" || two == "=>" || two == "|>" || two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||" || two == "+=" || two == "-=" || two == "*=" || two == "/="
+  two == "->" || two == "=>" || two == "|>" || two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||" || two == "+=" || two == "-=" || two == "*=" || two == "/=" || two == ".."
 }
 
 pub fn token_tag(kind: TokenKind) -> Str {
@@ -98,6 +99,7 @@ pub fn token_tag(kind: TokenKind) -> Str {
     TokenKind.Keyword => "kw",
     TokenKind.Ident => "id",
     TokenKind.IntLit => "int",
+    TokenKind.FloatLit => "float",
     TokenKind.StrLit => "str",
     TokenKind.Op => "op",
     TokenKind.Punct => "punct",
@@ -127,12 +129,21 @@ pub fn scan_tokens(src: Str) -> List<Token> {
       i = end_i
     } else if is_digit(ch) {
       let end_i = scan_digits_end(src, i + 1)
-      tokens = push(tokens, Token { kind: TokenKind.IntLit, lexeme: slice(src, i, end_i), pos: i })
-      i = end_i
+      if end_i + 1 < n && char_at(src, end_i) == "." && is_digit(char_at(src, end_i + 1)) {
+        let frac_end = scan_digits_end(src, end_i + 1)
+        tokens = push(tokens, Token { kind: TokenKind.FloatLit, lexeme: slice(src, i, frac_end), pos: i })
+        i = frac_end
+      } else {
+        tokens = push(tokens, Token { kind: TokenKind.IntLit, lexeme: slice(src, i, end_i), pos: i })
+        i = end_i
+      }
     } else if ch == "\"" {
       let end_i = scan_string_end(src, i + 1)
       tokens = push(tokens, Token { kind: TokenKind.StrLit, lexeme: slice(src, i, end_i), pos: i })
       i = end_i
+    } else if slice(src, i, i + 3) == "..=" {
+      tokens = push(tokens, Token { kind: TokenKind.Op, lexeme: "..=", pos: i })
+      i = i + 3
     } else if is_two_char_op(two) {
       tokens = push(tokens, Token { kind: TokenKind.Op, lexeme: two, pos: i })
       i = i + 2
@@ -167,4 +178,10 @@ test "std.selfhost Dyadic tokenizer scans functions pipelines and literals" {
   let loop_toks = scan_tokens("while x > 0 { x += res? }")
   assert_eq(loop_toks[0].lexeme, "while")
   assert_eq(token_tag(loop_toks[0].kind), "kw")
+  let wave2_toks = scan_tokens("for i in 0..=5 { let f = 3.14 }")
+  assert_eq(wave2_toks[3].lexeme, "0")
+  assert_eq(wave2_toks[4].lexeme, "..=")
+  assert_eq(wave2_toks[5].lexeme, "5")
+  assert_eq(token_tag(wave2_toks[10].kind), "float")
+  assert_eq(wave2_toks[10].lexeme, "3.14")
 }

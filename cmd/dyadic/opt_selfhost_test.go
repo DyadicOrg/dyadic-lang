@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/DyadicOrg/dyadic-lang/internal/ir"
 	"github.com/DyadicOrg/dyadic-lang/internal/runtime"
 	"github.com/DyadicOrg/dyadic-lang/internal/vm"
+	"github.com/DyadicOrg/dyadic-lang/internal/wasm"
 	"github.com/DyadicOrg/dyadic-lang/std"
 )
 
@@ -202,5 +204,134 @@ workflow main() -> Int with [Console] {
 	}
 	if !strings.Contains(wfOut.String(), "selfhost-ok") {
 		t.Fatalf("expected workflow stdout to contain \"selfhost-ok\", got %q", wfOut.String())
+	}
+}
+
+func TestSelfHostedCompilerRichFeaturesToVMRuntimeAndWasm(t *testing.T) {
+	tmp := t.TempDir()
+	driverPath := filepath.Join(tmp, "driver.dy")
+	targetSrc := `module demo.selfhost_rich
+
+cap Console {
+  effect io.write
+  risk safe
+}
+
+type Counter = {
+  x: Int,
+}
+
+enum Grade {
+  High,
+  Low,
+}
+
+fn add_ten(v: Int) -> Int {
+  return v + 10
+}
+
+pub fn eval_rich(n: Int) -> Int {
+  let c = Counter { x: 2 }
+  c.x += 3
+  let acc = 0
+  for i in 0..=4 {
+    acc += i
+  }
+  let has_four = 4 in (0..=4)
+  let boosted = acc |> add_ten()
+  let bonus = match n {
+    x when has_four && x > 5 => 100,
+    _ => 1,
+  }
+  return boosted + c.x + bonus
+}
+
+workflow main() -> Int with [Console] {
+  io.println("rich-selfhost")
+  return 125
+}
+`
+	driverSrc := "module demo.selfhost_rich_driver\nimport std.compiler\n\npub fn compile_target(src: Str) -> Str {\n  match compiler.compile_to_ir_json(src) {\n    Ok(js) => js,\n    Err(e) => \"ERR:\" + e,\n  }\n}\n"
+	if err := os.WriteFile(driverPath, []byte(driverSrc), 0o644); err != nil {
+		t.Fatalf("write driver.dy: %v", err)
+	}
+	_, _, driverMod, err := compileTarget(driverPath)
+	if err != nil {
+		t.Fatalf("compileTarget driver.dy failed: %v", err)
+	}
+	driverBM, err := vm.Compile(driverMod)
+	if err != nil {
+		t.Fatalf("vm.Compile driver failed: %v", err)
+	}
+	resAny, err := vm.Execute(driverBM, "compile_target", []any{targetSrc}, 3000000)
+	if err != nil {
+		t.Fatalf("vm.Execute compile_target failed: %v", err)
+	}
+	emittedJSON, ok := resAny.(string)
+	if !ok || strings.HasPrefix(emittedJSON, "ERR:") {
+		t.Fatalf("self-hosted compiler error: %v", resAny)
+	}
+	dycPath := filepath.Join(tmp, "rich.dyc")
+	if err := os.WriteFile(dycPath, []byte(emittedJSON), 0o644); err != nil {
+		t.Fatalf("write rich.dyc: %v", err)
+	}
+	compiledMod, err := ir.ReadDYC(dycPath)
+	if err != nil {
+		t.Fatalf("ir.ReadDYC failed: %v\nJSON:\n%s", err, emittedJSON)
+	}
+	if err := interop.ValidateIRSchema(compiledMod); err != nil {
+		t.Fatalf("ValidateIRSchema failed: %v", err)
+	}
+	if len(compiledMod.Types) != 1 || compiledMod.Types[0].Name != "Counter" {
+		t.Fatalf("expected Counter in self-hosted IRModule.Types, got %+v", compiledMod.Types)
+	}
+	if len(compiledMod.Enums) != 1 || compiledMod.Enums[0].Name != "Grade" {
+		t.Fatalf("expected Grade in self-hosted IRModule.Enums, got %+v", compiledMod.Enums)
+	}
+
+	// Execute on VM: acc=(0+1+2+3+4)=10 -> boosted=20, c.x=5, bonus=100 -> 125
+	compiledBM, err := vm.Compile(compiledMod)
+	if err != nil {
+		t.Fatalf("vm.Compile self-hosted module failed: %v", err)
+	}
+	gotVM, err := vm.Execute(compiledBM, "eval_rich", []any{int64(9)}, 50000)
+	if err != nil {
+		t.Fatalf("vm.Execute eval_rich failed: %v", err)
+	}
+	if gotVM != int64(125) {
+		t.Fatalf("expected VM eval_rich(9) == 125, got %#v", gotVM)
+	}
+
+	// Execute workflow on runtime engine
+	var wfOut bytes.Buffer
+	runRes, err := runtime.Run(context.Background(), compiledMod, "main", nil, runtime.Options{Stdout: &wfOut})
+	if err != nil {
+		t.Fatalf("runtime.Run self-hosted rich workflow failed: %v", err)
+	}
+	if runRes.Output != int64(125) || !strings.Contains(wfOut.String(), "rich-selfhost") {
+		t.Fatalf("unexpected runtime output %#v / stdout %q", runRes.Output, wfOut.String())
+	}
+
+	// Compile self-hosted IR straight to Wasm 1.0 and execute under Node 24!
+	wasmBytes, exports, err := wasm.Compile(compiledMod)
+	if err != nil {
+		t.Fatalf("wasm.Compile self-hosted IR failed: %v", err)
+	}
+	if len(exports) == 0 {
+		t.Fatalf("expected Wasm exports from self-hosted IR")
+	}
+	if nodeExe, err := exec.LookPath("node"); err == nil {
+		wasmPath := filepath.Join(tmp, "rich.wasm")
+		if err := os.WriteFile(wasmPath, wasmBytes, 0o644); err != nil {
+			t.Fatalf("write rich.wasm: %v", err)
+		}
+		nodeScript := `const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync(process.argv[1]), {}).then(({instance}) => console.log(instance.exports.eval_rich(9n).toString()));`
+		out, err := exec.Command(nodeExe, "-e", nodeScript, wasmPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("node self-hosted wasm execution failed: %v\n%s", err, string(out))
+		}
+		if strings.TrimSpace(string(out)) != "125" {
+			t.Fatalf("expected node Wasm eval_rich(9) == 125, got %q", strings.TrimSpace(string(out)))
+		}
 	}
 }
