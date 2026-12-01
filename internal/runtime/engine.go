@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -1095,12 +1096,42 @@ func (s *runSession) resolveSafePath(capSpec ir.IRCap, relPath string) (string, 
 }
 
 func matchPathGlob(pattern, slashPath string) bool {
-	if strings.HasSuffix(pattern, "/**") {
-		prefix := strings.TrimSuffix(pattern, "/**")
-		return slashPath == prefix || strings.HasPrefix(slashPath, prefix+"/")
+	pat := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(pattern)), "./")
+	p := strings.TrimPrefix(slashPath, "./")
+	if pat == "" {
+		return false
 	}
-	ok, err := filepath.Match(pattern, slashPath)
-	return err == nil && ok
+	if pat == "**" {
+		return true
+	}
+	return matchPathSegments(strings.Split(pat, "/"), strings.Split(p, "/"))
+}
+
+func matchPathSegments(patSegs, pathSegs []string) bool {
+	for len(patSegs) > 0 {
+		if patSegs[0] == "**" {
+			patSegs = patSegs[1:]
+			if len(patSegs) == 0 {
+				return true
+			}
+			for i := 0; i <= len(pathSegs); i++ {
+				if matchPathSegments(patSegs, pathSegs[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(pathSegs) == 0 {
+			return false
+		}
+		ok, err := path.Match(patSegs[0], pathSegs[0])
+		if err != nil || !ok {
+			return false
+		}
+		patSegs = patSegs[1:]
+		pathSegs = pathSegs[1:]
+	}
+	return len(pathSegs) == 0
 }
 
 func checkAllowedHost(capSpec ir.IRCap, rawURL string) error {

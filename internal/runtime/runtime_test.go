@@ -509,4 +509,9 @@ workflow shell_blocked() -> Str with [Shell] {
 	if !ok || !strings.Contains(outStr, "go version") {
 		t.Fatalf("expected go version output, got %v", shellRes.Output)
 	}
+
+	// Cross-platform slash glob parity checks
+	if !matchPathGlob("**", "data/nested/a.txt") || !matchPathGlob("data/**", "data") || !matchPathGlob("data/**", "data/a.txt") || !matchPathGlob("notes/*", "notes/a.txt") || matchPathGlob("notes/*", "notes/sub/a.txt") || !matchPathGlob("src/**/file.dy", "src/a/b/file.dy") {
+		t.Fatalf("unexpected matchPathGlob cross-platform behavior")
+	}
 }
