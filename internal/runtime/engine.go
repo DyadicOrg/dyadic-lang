@@ -810,7 +810,7 @@ func (s *runSession) dispatchNodeOp(
 func (s *runSession) dispatchHostBuiltin(ctx context.Context, n ir.IRNode, args []any) (any, error) {
 	capSpec := s.capsByID[n.Capability]
 	switch n.Symbol {
-	case "io.print", "io.println":
+	case "io.print", "io.println", "console_print":
 		parts := make([]string, len(args))
 		for i, a := range args {
 			parts[i] = asString(a)
@@ -1395,7 +1395,7 @@ func (s *runSession) collectConflicts() []EvidenceConflict {
 
 func acceptedEffectsForSymbol(symbol string) ([]string, bool) {
 	switch symbol {
-	case "io.print", "io.println":
+	case "io.print", "io.println", "console_print":
 		return []string{"io.write", "io.print", "io"}, true
 	case "net.fetch", "net.search":
 		return []string{"net.read", "net"}, true
@@ -1505,7 +1505,7 @@ func estimateOpCost(op, symbol string) float64 {
 	case "speculate_read":
 		return 0.001
 	case "effect_call":
-		if symbol == "io.print" || symbol == "io.println" {
+		if symbol == "io.print" || symbol == "io.println" || symbol == "console_print" {
 			return 0
 		}
 		return 0.0005

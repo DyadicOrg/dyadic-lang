@@ -226,6 +226,12 @@ func exprToPOGValue(e ir.IRExpr, params map[string]any) any {
 		for i, a := range e.Args {
 			args[i] = exprToPOGValue(a, params)
 		}
+		if e.Name == "" && e.Cond != nil {
+			return map[string]any{
+				"$call_expr": exprToPOGValue(*e.Cond, params),
+				"args":       args,
+			}
+		}
 		return map[string]any{
 			"$call": e.Name,
 			"args":  args,
@@ -256,7 +262,9 @@ func exprToPOGValue(e ir.IRExpr, params map[string]any) any {
 		}
 	case "match":
 		var targetVal any
-		if len(e.Args) > 0 {
+		if e.Cond != nil {
+			targetVal = exprToPOGValue(*e.Cond, params)
+		} else if len(e.Args) > 0 {
 			targetVal = exprToPOGValue(e.Args[0], params)
 		}
 		arms := make([]any, len(e.Arms))

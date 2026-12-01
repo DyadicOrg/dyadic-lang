@@ -30,7 +30,11 @@ import (
 	"github.com/DyadicOrg/dyadic-lang/std"
 )
 
-const versionString = "dyadic 0.2.0 (ir=dyadic.ir/1 bc=dyadic.bc/1 wasm=1.0 bundle=dyadic.blackbox.bundle/1)"
+var version = "0.2.0"
+
+func versionString() string {
+	return fmt.Sprintf("dyadic %s (ir=dyadic.ir/1 bc=dyadic.bc/1 wasm=1.0 bundle=dyadic.blackbox.bundle/1)", version)
+}
 
 func main() {
 	os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -46,7 +50,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	switch sub {
 	case "version", "-v", "--version":
-		fmt.Fprintln(stdout, versionString)
+		fmt.Fprintln(stdout, versionString())
 		return 0
 	case "help", "-h", "--help":
 		printUsage(stdout)

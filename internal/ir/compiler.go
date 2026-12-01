@@ -69,10 +69,21 @@ func Compile(prog *types.Program) (*IRModule, error) {
 		mod.Budgets = append(mod.Budgets, convertBudget(b.Spec, k))
 	}
 
+	typeMap := make(map[string]*ast.TypeDecl)
 	for _, k := range sortedKeys(prog.Types) {
 		td := prog.Types[k]
+		if !prog.TypeAmb[td.Name] {
+			typeMap[prog.CanonicalTypeName(td)] = td
+		}
+	}
+	for _, k := range sortedKeys(prog.QualifiedTypes) {
+		td := prog.QualifiedTypes[k]
+		typeMap[prog.CanonicalTypeName(td)] = td
+	}
+	for _, cname := range sortedKeys(typeMap) {
+		td := typeMap[cname]
 		it := IRType{
-			Name:       td.Name,
+			Name:       cname,
 			TypeParams: append([]string(nil), td.TypeParams...),
 		}
 		if len(td.Alias.Fields) > 0 {
@@ -88,8 +99,19 @@ func Compile(prog *types.Program) (*IRModule, error) {
 		mod.Types = append(mod.Types, it)
 	}
 
+	enumMap := make(map[string]*ast.EnumDecl)
 	for _, k := range sortedKeys(prog.Enums) {
 		ed := prog.Enums[k]
+		if !prog.EnumAmb[ed.Name] {
+			enumMap[prog.CanonicalEnumName(ed)] = ed
+		}
+	}
+	for _, k := range sortedKeys(prog.QualifiedEnums) {
+		ed := prog.QualifiedEnums[k]
+		enumMap[prog.CanonicalEnumName(ed)] = ed
+	}
+	for _, cname := range sortedKeys(enumMap) {
+		ed := enumMap[cname]
 		var variants []IREnumVariant
 		for _, v := range ed.Variants {
 			fields := make([]string, len(v.Fields))
@@ -99,7 +121,7 @@ func Compile(prog *types.Program) (*IRModule, error) {
 			variants = append(variants, IREnumVariant{Name: v.Name, Fields: fields})
 		}
 		mod.Enums = append(mod.Enums, IREnum{
-			Name:       ed.Name,
+			Name:       cname,
 			TypeParams: append([]string(nil), ed.TypeParams...),
 			Variants:   variants,
 		})
@@ -585,19 +607,7 @@ func (b *graphBuilder) buildExprNode(id, bind string, expr ast.Expr, mod ast.Mod
 func (b *graphBuilder) classifyNode(expr ast.Expr, lowered IRExpr) (op, symbol, capName, risk string, speculatable bool, inputs []IRExpr) {
 	if bin, ok := expr.(*ast.BinaryExpr); ok && bin.Op == "|>" {
 		if call, ok := bin.Right.(*ast.CallExpr); ok {
-			args := make([]ast.Expr, 0, 1+len(call.Args))
-			args = append(args, bin.Left)
-			args = append(args, call.Args...)
-			synth := &ast.CallExpr{Callee: call.Callee, Args: args, Span: call.Span}
-			if capDecl, exists := b.prog.CallCaps[call]; exists {
-				b.prog.CallCaps[synth] = capDecl
-			}
-			if rc, exists := b.prog.ResolvedCalls[call]; exists {
-				b.prog.ResolvedCalls[synth] = rc
-			}
-			expr = synth
-			depsDummy := map[string]bool{}
-			lowered = lowerExpr(synth, b.boundRef, depsDummy, b.prog)
+			expr = call
 		}
 	}
 
@@ -608,10 +618,14 @@ func (b *graphBuilder) classifyNode(expr ast.Expr, lowered IRExpr) (op, symbol, 
 		return "branch", "if", "", "", false, []IRExpr{lowered}
 	case *ast.CallExpr:
 		name := resolvedCallName(b.prog, e)
+		isDynamic := b.prog != nil && b.prog.DynamicCalls != nil && b.prog.DynamicCalls[e]
 		capDecl := b.prog.CallCaps[e]
 		if capDecl != nil {
 			capName = capDecl.Name
 			risk = capDecl.Risk
+		}
+		if isDynamic || (name == "" && lowered.Cond != nil) {
+			return "pure_call", "eval", capName, risk, false, []IRExpr{lowered}
 		}
 		if name == "agent.run" {
 			agName := ""
@@ -624,6 +638,12 @@ func (b *graphBuilder) classifyNode(expr ast.Expr, lowered IRExpr) (op, symbol, 
 				risk = "safe"
 			}
 			return "agent_run", agName, capName, risk, false, lowered.Args
+		}
+		if name == "console_print" || name == "io.print" || name == "io.println" {
+			if risk == "" {
+				risk = "safe"
+			}
+			return "effect_call", name, capName, risk, false, lowered.Args
 		}
 		if capDecl != nil {
 			if capDecl.Risk == "read" {
@@ -1012,7 +1032,13 @@ func lowerExpr(expr ast.Expr, bound map[string]FutureRef, deps map[string]bool, 
 		for i, f := range e.Fields {
 			fields[i] = IRFieldInit{Name: f.Name, Value: lowerExpr(f.Value, bound, deps, prog)}
 		}
-		return IRExpr{Kind: "struct", Name: e.TypeName, Fields: fields}
+		typeName := e.TypeName
+		if prog != nil && prog.ResolvedTypes != nil {
+			if resolved, ok := prog.ResolvedTypes[e]; ok && resolved != "" {
+				typeName = resolved
+			}
+		}
+		return IRExpr{Kind: "struct", Name: typeName, Fields: fields}
 	case *ast.UnaryExpr:
 		return IRExpr{Kind: "unary", Name: e.Op, Args: []IRExpr{lowerExpr(e.Expr, bound, deps, prog)}}
 	case *ast.BinaryExpr:
@@ -1094,7 +1120,17 @@ func lowerExpr(expr ast.Expr, bound map[string]FutureRef, deps map[string]bool, 
 		for i, a := range e.Args {
 			args[i] = lowerExpr(a, bound, deps, prog)
 		}
-		return IRExpr{Kind: "call", Name: resolvedCallName(prog, e), Args: args}
+		name := resolvedCallName(prog, e)
+		isDynamic := prog != nil && prog.DynamicCalls != nil && prog.DynamicCalls[e]
+		if isDynamic || name == "" {
+			var calleePtr *IRExpr
+			if e.Callee != nil {
+				ce := lowerExpr(e.Callee, bound, deps, prog)
+				calleePtr = &ce
+			}
+			return IRExpr{Kind: "call", Cond: calleePtr, Args: args}
+		}
+		return IRExpr{Kind: "call", Name: name, Args: args}
 	case *ast.VerifyExpr:
 		return IRExpr{Kind: "verify", Args: []IRExpr{lowerExpr(e.Target, bound, deps, prog)}}
 	case *ast.TryExpr:
@@ -1112,6 +1148,10 @@ func lowerExpr(expr ast.Expr, bound map[string]FutureRef, deps map[string]bool, 
 		return IRExpr{Kind: "if", Cond: &cond, Then: thenStmts, Else: elseStmts}
 	case *ast.MatchExpr:
 		subj := lowerExpr(e.Subject, bound, deps, prog)
+		resolvedEnum := ""
+		if prog != nil && prog.ResolvedEnums != nil {
+			resolvedEnum = prog.ResolvedEnums[e]
+		}
 		arms := make([]IRMatchArm, len(e.Arms))
 		for i, arm := range e.Arms {
 			stmts := make([]IRStmt, len(arm.Stmts))
@@ -1123,8 +1163,12 @@ func lowerExpr(expr ast.Expr, bound map[string]FutureRef, deps map[string]bool, 
 				ge := lowerExpr(arm.Guard, bound, deps, prog)
 				guardIR = &ge
 			}
+			enumName := arm.EnumName
+			if enumName != "" && resolvedEnum != "" {
+				enumName = resolvedEnum
+			}
 			arms[i] = IRMatchArm{
-				EnumName: arm.EnumName,
+				EnumName: enumName,
 				Pattern:  arm.Pattern,
 				LitKind:  arm.LitKind,
 				Bind:     arm.Bind,

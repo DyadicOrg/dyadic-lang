@@ -92,8 +92,11 @@ func TestRecorderVerifyAndTamperDetection(t *testing.T) {
 
 func TestPythonStandaloneVerifierParity(t *testing.T) {
 	pyVerifier := os.Getenv("DYADIC_BLACKBOX_REF_VERIFIER")
+	if pyVerifier == "" {
+		t.Skip("DYADIC_BLACKBOX_REF_VERIFIER not set")
+	}
 	if _, err := os.Stat(pyVerifier); err != nil {
-		t.Skip("DYADIC_BLACKBOX_REF_VERIFIER not set or missing")
+		t.Skip("reference standalone verifier not present")
 	}
 	pyExe, err := exec.LookPath("python")
 	if err != nil {

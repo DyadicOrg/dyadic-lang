@@ -150,6 +150,10 @@ type Program struct {
 	FunctionAmb        map[string]bool
 	FuncModule         map[*ast.FuncDecl]string
 	CanonicalFuncs     map[*ast.FuncDecl]string
+	TypeModule         map[*ast.TypeDecl]string
+	EnumModule         map[*ast.EnumDecl]string
+	TypeAmb            map[string]bool
+	EnumAmb            map[string]bool
 	QualifiedTypes     map[string]*ast.TypeDecl
 	QualifiedEnums     map[string]*ast.EnumDecl
 	QualifiedFunctions map[string]*ast.FuncDecl
@@ -164,6 +168,8 @@ type Program struct {
 	CallCaps           map[ast.Expr]*ast.CapDecl
 	ResolvedCalls      map[ast.Expr]string
 	ResolvedEnums      map[ast.Expr]string
+	ResolvedTypes      map[ast.Expr]string
+	DynamicCalls       map[ast.Expr]bool
 	Diagnostics        []Diagnostic
 }
 
@@ -180,6 +186,32 @@ func (p *Program) CanonicalFuncName(fn *ast.FuncDecl) string {
 	return fn.Name
 }
 
+// CanonicalTypeName returns the unique compiled type name for td within this program.
+func (p *Program) CanonicalTypeName(td *ast.TypeDecl) string {
+	if td == nil {
+		return ""
+	}
+	if p != nil && p.TypeAmb[td.Name] {
+		if modName := p.TypeModule[td]; modName != "" {
+			return modName + "::" + td.Name
+		}
+	}
+	return td.Name
+}
+
+// CanonicalEnumName returns the unique compiled enum name for ed within this program.
+func (p *Program) CanonicalEnumName(ed *ast.EnumDecl) string {
+	if ed == nil {
+		return ""
+	}
+	if p != nil && p.EnumAmb[ed.Name] {
+		if modName := p.EnumModule[ed]; modName != "" {
+			return modName + "::" + ed.Name
+		}
+	}
+	return ed.Name
+}
+
 type symbolMeta struct {
 	Module string
 	Pub    bool
@@ -187,15 +219,21 @@ type symbolMeta struct {
 }
 
 type checker struct {
-	prog        *Program
-	currentFile *ast.ModuleFile
-	currentFunc *ast.FuncDecl
-	inLambda    bool
-	loopDepth   int
-	grantedCaps map[string]*ast.CapDecl
-	approved    map[string]bool
-	env         map[string]Type
-	typeParams  map[string]bool
+	prog           *Program
+	currentFile    *ast.ModuleFile
+	currentFunc    *ast.FuncDecl
+	currentRetType Type
+	hasRetType     bool
+	inLambda       bool
+	lambdaRetTypes []Type
+	stmtDiscard    bool
+	expectedType   *Type
+	overrideMod    string
+	loopDepth      int
+	grantedCaps    map[string]*ast.CapDecl
+	approved       map[string]bool
+	env            map[string]Type
+	typeParams     map[string]bool
 }
 
 // Check runs static semantic analysis across all parsed module files in a workspace.
@@ -215,6 +253,10 @@ func Check(ws *project.Workspace, files []*ast.ModuleFile) (*Program, error) {
 		FunctionAmb:        make(map[string]bool),
 		FuncModule:         make(map[*ast.FuncDecl]string),
 		CanonicalFuncs:     make(map[*ast.FuncDecl]string),
+		TypeModule:         make(map[*ast.TypeDecl]string),
+		EnumModule:         make(map[*ast.EnumDecl]string),
+		TypeAmb:            make(map[string]bool),
+		EnumAmb:            make(map[string]bool),
 		QualifiedTypes:     make(map[string]*ast.TypeDecl),
 		QualifiedEnums:     make(map[string]*ast.EnumDecl),
 		QualifiedFunctions: make(map[string]*ast.FuncDecl),
@@ -226,6 +268,8 @@ func Check(ws *project.Workspace, files []*ast.ModuleFile) (*Program, error) {
 		CallCaps:           make(map[ast.Expr]*ast.CapDecl),
 		ResolvedCalls:      make(map[ast.Expr]string),
 		ResolvedEnums:      make(map[ast.Expr]string),
+		ResolvedTypes:      make(map[ast.Expr]string),
+		DynamicCalls:       make(map[ast.Expr]bool),
 	}
 
 	c := &checker{prog: prog}
@@ -297,24 +341,46 @@ func (c *checker) collectSymbols(files []*ast.ModuleFile) {
 		for _, decl := range mf.Decls {
 			switch d := decl.(type) {
 			case *ast.TypeDecl:
-				if _, exists := c.prog.Types[d.Name]; exists {
-					c.errf(d.Span, "duplicate type %q", d.Name)
+				c.prog.TypeModule[d] = modName
+				if modName != "" {
+					qKey := modName + "." + d.Name
+					if _, existsQ := c.prog.QualifiedTypes[qKey]; existsQ {
+						c.errf(d.Span, "duplicate type %q in module %q", d.Name, modName)
+					} else {
+						c.prog.QualifiedTypes[qKey] = d
+						c.prog.SymbolOrigin["type:"+qKey] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
+					}
+				}
+				if prev, exists := c.prog.Types[d.Name]; exists {
+					if modName != "" && c.prog.TypeModule[prev] != "" && c.prog.TypeModule[prev] != modName {
+						c.prog.TypeAmb[d.Name] = true
+					} else if modName == "" {
+						c.errf(d.Span, "duplicate type %q", d.Name)
+					}
 				} else {
 					c.prog.Types[d.Name] = d
 					c.prog.SymbolOrigin["type:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 				}
-				if modName != "" {
-					c.prog.QualifiedTypes[modName+"."+d.Name] = d
-				}
 			case *ast.EnumDecl:
-				if _, exists := c.prog.Enums[d.Name]; exists {
-					c.errf(d.Span, "duplicate enum %q", d.Name)
+				c.prog.EnumModule[d] = modName
+				if modName != "" {
+					qKey := modName + "." + d.Name
+					if _, existsQ := c.prog.QualifiedEnums[qKey]; existsQ {
+						c.errf(d.Span, "duplicate enum %q in module %q", d.Name, modName)
+					} else {
+						c.prog.QualifiedEnums[qKey] = d
+						c.prog.SymbolOrigin["enum:"+qKey] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
+					}
+				}
+				if prev, exists := c.prog.Enums[d.Name]; exists {
+					if modName != "" && c.prog.EnumModule[prev] != "" && c.prog.EnumModule[prev] != modName {
+						c.prog.EnumAmb[d.Name] = true
+					} else if modName == "" {
+						c.errf(d.Span, "duplicate enum %q", d.Name)
+					}
 				} else {
 					c.prog.Enums[d.Name] = d
 					c.prog.SymbolOrigin["enum:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
-				}
-				if modName != "" {
-					c.prog.QualifiedEnums[modName+"."+d.Name] = d
 				}
 			case *ast.CapDecl:
 				if _, exists := c.prog.Caps[d.Name]; exists {
@@ -437,6 +503,36 @@ func (c *checker) checkVisibility(kind, name string, span lexer.Span) {
 	if !meta.Pub {
 		c.errf(span, "%s %q in module %q is private; mark it pub to use from module %q", kind, name, meta.Module, curMod)
 	}
+}
+
+func (c *checker) checkTypeDeclVisibility(td *ast.TypeDecl, span lexer.Span) {
+	if td == nil || c.currentFile == nil {
+		return
+	}
+	curMod := moduleNameOfFile(c.currentFile)
+	if curMod == "" {
+		return
+	}
+	modName := c.prog.TypeModule[td]
+	if modName == "" || modName == curMod || td.Pub {
+		return
+	}
+	c.errf(span, "type %q in module %q is private; mark it pub to use from module %q", td.Name, modName, curMod)
+}
+
+func (c *checker) checkEnumDeclVisibility(ed *ast.EnumDecl, span lexer.Span) {
+	if ed == nil || c.currentFile == nil {
+		return
+	}
+	curMod := moduleNameOfFile(c.currentFile)
+	if curMod == "" {
+		return
+	}
+	modName := c.prog.EnumModule[ed]
+	if modName == "" || modName == curMod || ed.Pub {
+		return
+	}
+	c.errf(span, "enum %q in module %q is private; mark it pub to use from module %q", ed.Name, modName, curMod)
 }
 
 func (c *checker) validateTopLevelDecls() {
@@ -620,35 +716,100 @@ func (c *checker) checkFunction(fn *ast.FuncDecl) {
 		return
 	}
 
-	lastType := TypeVoid
-	for i, stmt := range fn.Body {
-		st := c.checkStmt(stmt)
-		if i == len(fn.Body)-1 {
-			lastType = st
-		}
-		if _, isRet := stmt.(*ast.ReturnStmt); isRet {
-			lastType = st
-		}
-	}
+	savedRet := c.currentRetType
+	savedHasRet := c.hasRetType
+	c.currentRetType = retType
+	c.hasRetType = true
+	defer func() {
+		c.currentRetType = savedRet
+		c.hasRetType = savedHasRet
+	}()
+
+	lastType, terminated := c.checkBlock(fn.Body, retType.Kind != "void")
 
 	if retType.Kind != "void" && !c.assignable(lastType, retType) {
+		if terminated && lastType.Kind == "void" {
+			return
+		}
 		c.errf(fn.Span, "function %q returns %s, expected %s", fn.Name, lastType.String(), retType.String())
 	}
+}
+
+func stmtsTerminateControl(stmts []ast.Stmt) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	last := stmts[len(stmts)-1]
+	switch s := last.(type) {
+	case *ast.ReturnStmt, *ast.BreakStmt, *ast.ContinueStmt:
+		return true
+	case *ast.ExprStmt:
+		return exprTerminatesControl(s.Expr)
+	default:
+		return false
+	}
+}
+
+func exprTerminatesControl(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.IfExpr:
+		return len(x.Else) > 0 && stmtsTerminateControl(x.Then) && stmtsTerminateControl(x.Else)
+	case *ast.MatchExpr:
+		if len(x.Arms) == 0 {
+			return false
+		}
+		for _, arm := range x.Arms {
+			if len(arm.Stmts) == 0 || !stmtsTerminateControl(arm.Stmts) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *checker) checkBlock(stmts []ast.Stmt, wantValue bool) (Type, bool) {
+	lastType := TypeVoid
+	terminated := false
+	for i, st := range stmts {
+		isLast := i == len(stmts)-1
+		prevDiscard := c.stmtDiscard
+		if !wantValue || !isLast {
+			c.stmtDiscard = true
+		} else {
+			c.stmtDiscard = false
+		}
+		t := c.checkStmt(st)
+		c.stmtDiscard = prevDiscard
+		if isLast {
+			lastType = t
+		}
+		if _, isRet := st.(*ast.ReturnStmt); isRet {
+			lastType = t
+			terminated = true
+		}
+	}
+	if stmtsTerminateControl(stmts) {
+		terminated = true
+	}
+	return lastType, terminated
 }
 
 func (c *checker) checkStmt(stmt ast.Stmt) Type {
 	switch s := stmt.(type) {
 	case *ast.LetStmt:
 		c.checkModifiers(s.Mod, s.Span)
-		valType := c.checkExpr(s.Value)
 		if s.Type != nil {
 			wantType := c.resolveTypeRef(*s.Type, s.Span)
+			valType := c.checkExprExpected(s.Value, &wantType)
 			if !c.assignable(valType, wantType) {
 				c.errf(s.Span, "let %s annotated as %s, got %s", s.Name, wantType.String(), valType.String())
 			}
 			c.env[s.Name] = wantType
 			return wantType
 		}
+		valType := c.checkExpr(s.Value)
 		c.env[s.Name] = valType
 		return valType
 	case *ast.AssignStmt:
@@ -657,7 +818,7 @@ func (c *checker) checkStmt(stmt ast.Stmt) Type {
 			c.errf(s.Span, "cannot assign to undefined variable %q", s.Name)
 			return c.checkExpr(s.Value)
 		}
-		valType := c.checkExpr(s.Value)
+		valType := c.checkExprExpected(s.Value, &prevType)
 		if valType.Tainted {
 			c.env[s.Name] = TaintedOf(prevType.UnwrapTaint())
 		} else if !c.assignable(valType, prevType) {
@@ -690,9 +851,7 @@ func (c *checker) checkStmt(stmt ast.Stmt) Type {
 			c.env[s.IndexName] = TypeInt
 		}
 		c.env[s.VarName] = elemType
-		for _, bodyStmt := range s.Body {
-			c.checkStmt(bodyStmt)
-		}
+		c.checkBlock(s.Body, false)
 		c.loopDepth--
 		c.env = saved
 		return TypeVoid
@@ -703,9 +862,7 @@ func (c *checker) checkStmt(stmt ast.Stmt) Type {
 		}
 		saved := c.cloneEnv()
 		c.loopDepth++
-		for _, bodyStmt := range s.Body {
-			c.checkStmt(bodyStmt)
-		}
+		c.checkBlock(s.Body, false)
 		c.loopDepth--
 		c.env = saved
 		return TypeVoid
@@ -781,10 +938,22 @@ func (c *checker) checkStmt(stmt ast.Stmt) Type {
 		}
 		return TypeVoid
 	case *ast.ReturnStmt:
-		if s.Value == nil {
-			return TypeVoid
+		retT := TypeVoid
+		if s.Value != nil {
+			if c.hasRetType && !c.inLambda {
+				retT = c.checkExprExpected(s.Value, &c.currentRetType)
+			} else {
+				retT = c.checkExpr(s.Value)
+			}
 		}
-		return c.checkExpr(s.Value)
+		if c.inLambda {
+			c.lambdaRetTypes = append(c.lambdaRetTypes, retT)
+		} else if c.hasRetType && c.currentFunc != nil {
+			if !c.assignable(retT, c.currentRetType) {
+				c.errf(s.Span, "return type %s does not match enclosing function %q return type %s", retT.String(), c.currentFunc.Name, c.currentRetType.String())
+			}
+		}
+		return retT
 	case *ast.RequireApprovalStmt:
 		if !c.currentFunc.Effectful && !c.currentFunc.Workflow {
 			c.errf(s.Span, "require approval is forbidden inside pure fn %q", c.currentFunc.Name)
@@ -798,7 +967,7 @@ func (c *checker) checkStmt(stmt ast.Stmt) Type {
 		return TypeVoid
 	case *ast.ExprStmt:
 		c.checkModifiers(s.Mod, s.Span)
-		return c.checkExpr(s.Expr)
+		return c.checkExprWithMode(s.Expr, !c.stmtDiscard)
 	default:
 		return TypeVoid
 	}
@@ -826,10 +995,25 @@ func (c *checker) checkModifiers(mod ast.Modifiers, span lexer.Span) {
 }
 
 func (c *checker) checkExpr(expr ast.Expr) Type {
+	return c.checkExprWithMode(expr, true)
+}
+
+func (c *checker) checkExprExpected(expr ast.Expr, want *Type) Type {
+	prevExp := c.expectedType
+	c.expectedType = want
+	t := c.checkExprWithMode(expr, true)
+	c.expectedType = prevExp
+	return t
+}
+
+func (c *checker) checkExprWithMode(expr ast.Expr, wantValue bool) Type {
 	if expr == nil {
 		return TypeVoid
 	}
+	prevDiscard := c.stmtDiscard
+	c.stmtDiscard = !wantValue
 	t := c.inferExpr(expr)
+	c.stmtDiscard = prevDiscard
 	c.prog.ExprTypes[expr] = t
 	return t
 }
@@ -870,8 +1054,8 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		case "user", "project", "run":
 			return TypeStr
 		}
-		if _, ok := c.prog.Enums[e.Name]; ok {
-			return Type{Kind: "enum_type", Name: e.Name}
+		if ed := c.resolveEnumByName(e.Name); ed != nil {
+			return Type{Kind: "enum_type", Name: ed.Name, Module: c.prog.EnumModule[ed]}
 		}
 		if modPath, ok := c.resolveModuleAlias(e.Name); ok {
 			return Type{Kind: "module_ns", Name: modPath}
@@ -883,38 +1067,157 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		return TypeAny
 
 	case *ast.ListExpr:
+		var expElem *Type
+		if c.expectedType != nil {
+			exp := c.expectedType.UnwrapTaint()
+			if exp.Kind == "list" && exp.Elem != nil && exp.Elem.Kind != "any" {
+				expElem = exp.Elem
+			}
+		}
+		prevExp := c.expectedType
+		c.expectedType = nil
+		defer func() { c.expectedType = prevExp }()
+
 		if len(e.Items) == 0 {
+			if expElem != nil {
+				return ListOf(*expElem)
+			}
 			return ListOf(TypeAny)
 		}
+		anyTainted := false
+		if expElem != nil {
+			for _, item := range e.Items {
+				it := c.checkExprExpected(item, expElem)
+				if it.Tainted {
+					anyTainted = true
+				}
+				if !c.assignable(it.UnwrapTaint(), *expElem) {
+					c.errf(item.GetSpan(), "list elements must have compatible types: expected %s, got %s", expElem.String(), it.UnwrapTaint().String())
+				}
+			}
+			res := ListOf(*expElem)
+			if anyTainted {
+				return TaintedOf(res)
+			}
+			return res
+		}
 		first := c.checkExpr(e.Items[0])
-		anyTainted := first.Tainted
+		anyTainted = first.Tainted
+		elemT := first.UnwrapTaint()
+		mixed := false
 		for _, item := range e.Items[1:] {
 			it := c.checkExpr(item)
 			if it.Tainted {
 				anyTainted = true
 			}
+			if !mixed {
+				merged, ok := c.unifyTypesStrict(elemT, it.UnwrapTaint())
+				if !ok {
+					mixed = true
+					elemT = TypeAny
+				} else {
+					elemT = merged
+				}
+			}
 		}
-		res := ListOf(first.UnwrapTaint())
+		res := ListOf(elemT)
 		if anyTainted {
 			return TaintedOf(res)
 		}
 		return res
 
 	case *ast.MapExpr:
+		var expKey, expVal *Type
+		if c.expectedType != nil {
+			exp := c.expectedType.UnwrapTaint()
+			if exp.Kind == "map" {
+				if exp.Key != nil && exp.Key.Kind != "any" {
+					expKey = exp.Key
+				}
+				if exp.Elem != nil && exp.Elem.Kind != "any" {
+					expVal = exp.Elem
+				}
+			}
+		}
+		prevExp := c.expectedType
+		c.expectedType = nil
+		defer func() { c.expectedType = prevExp }()
+
 		if len(e.Entries) == 0 {
-			return MapOf(TypeStr, TypeAny)
+			kT := TypeStr
+			vT := TypeAny
+			if expKey != nil {
+				kT = *expKey
+			}
+			if expVal != nil {
+				vT = *expVal
+			}
+			return MapOf(kT, vT)
+		}
+		if expKey != nil || expVal != nil {
+			anyTainted := false
+			keyT := TypeStr
+			if expKey != nil {
+				keyT = *expKey
+			}
+			valT := TypeAny
+			if expVal != nil {
+				valT = *expVal
+			}
+			for i, ent := range e.Entries {
+				ekt := c.checkExprExpected(ent.Key, expKey)
+				evt := c.checkExprExpected(ent.Value, expVal)
+				if ekt.Tainted || evt.Tainted {
+					anyTainted = true
+				}
+				if expKey != nil {
+					if !c.assignable(ekt.UnwrapTaint(), *expKey) {
+						c.errf(ent.Key.GetSpan(), "map keys must have compatible types: expected %s, got %s", expKey.String(), ekt.UnwrapTaint().String())
+					}
+				} else if i == 0 {
+					keyT = ekt.UnwrapTaint()
+				} else if mergedK, ok := c.unifyTypesStrict(keyT, ekt.UnwrapTaint()); !ok {
+					c.errf(ent.Key.GetSpan(), "map keys must have compatible types: expected %s, got %s", keyT.String(), ekt.UnwrapTaint().String())
+				} else {
+					keyT = mergedK
+				}
+				if expVal != nil && !c.assignable(evt.UnwrapTaint(), *expVal) {
+					c.errf(ent.Value.GetSpan(), "map values must have compatible types: expected %s, got %s", expVal.String(), evt.UnwrapTaint().String())
+				}
+			}
+			res := MapOf(keyT, valT)
+			if anyTainted {
+				return TaintedOf(res)
+			}
+			return res
 		}
 		kt := c.checkExpr(e.Entries[0].Key)
 		vt := c.checkExpr(e.Entries[0].Value)
 		anyTainted := kt.Tainted || vt.Tainted
+		keyT := kt.UnwrapTaint()
+		valT := vt.UnwrapTaint()
+		mixedVals := false
 		for _, ent := range e.Entries[1:] {
 			ekt := c.checkExpr(ent.Key)
 			evt := c.checkExpr(ent.Value)
 			if ekt.Tainted || evt.Tainted {
 				anyTainted = true
 			}
+			if mergedK, ok := c.unifyTypesStrict(keyT, ekt.UnwrapTaint()); !ok {
+				c.errf(ent.Key.GetSpan(), "map keys must have compatible types: expected %s, got %s", keyT.String(), ekt.UnwrapTaint().String())
+			} else {
+				keyT = mergedK
+			}
+			if !mixedVals {
+				if mergedV, ok := c.unifyTypesStrict(valT, evt.UnwrapTaint()); !ok {
+					mixedVals = true
+					valT = TypeAny
+				} else {
+					valT = mergedV
+				}
+			}
 		}
-		res := MapOf(kt.UnwrapTaint(), vt.UnwrapTaint())
+		res := MapOf(keyT, valT)
 		if anyTainted {
 			return TaintedOf(res)
 		}
@@ -923,7 +1226,9 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 	case *ast.LambdaExpr:
 		savedEnv := c.cloneEnv()
 		savedInLam := c.inLambda
+		savedLamRets := c.lambdaRetTypes
 		c.inLambda = true
+		c.lambdaRetTypes = nil
 		pTypes := make([]Type, len(e.Params))
 		for i, param := range e.Params {
 			pt := TypeAny
@@ -933,16 +1238,15 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 			pTypes[i] = pt
 			c.env[param.Name] = pt
 		}
-		retT := TypeVoid
-		for i, st := range e.Body {
-			t := c.checkStmt(st)
-			if i == len(e.Body)-1 {
-				retT = t
-			}
-			if _, isRet := st.(*ast.ReturnStmt); isRet {
-				retT = t
+		retT, _ := c.checkBlock(e.Body, true)
+		for _, rt := range c.lambdaRetTypes {
+			if merged, ok := c.unifyTypesStrict(retT, rt); ok {
+				retT = merged
+			} else {
+				c.errf(e.Span, "lambda returns inconsistent types: %s and %s", retT.String(), rt.String())
 			}
 		}
+		c.lambdaRetTypes = savedLamRets
 		c.inLambda = savedInLam
 		c.env = savedEnv
 		return FuncOf(pTypes, retT)
@@ -954,15 +1258,16 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 			}
 			return Type{Kind: "struct", Name: "Record"}
 		}
-		td, ok := c.prog.Types[e.TypeName]
-		if !ok {
+		td := c.resolveTypeByName(e.TypeName)
+		if td == nil {
 			c.errf(e.Span, "unknown struct type %q", e.TypeName)
 			for _, f := range e.Fields {
 				c.checkExpr(f.Value)
 			}
 			return TypeAny
 		}
-		c.checkVisibility("type", td.Name, e.Span)
+		c.checkTypeDeclVisibility(td, e.Span)
+		c.prog.ResolvedTypes[e] = c.prog.CanonicalTypeName(td)
 		fieldTypes := make([]Type, len(e.Fields))
 		anyTainted := false
 		for i, f := range e.Fields {
@@ -988,8 +1293,9 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 				}
 			}
 		}
-		expected := c.resolveTypeRefWithSubst(td.Alias, td.Span, subst)
+		expected := c.resolveTypeRefInMod(c.prog.TypeModule[td], td.Alias, td.Span, subst)
 		expected.Name = td.Name
+		expected.Module = c.prog.TypeModule[td]
 		if len(td.TypeParams) > 0 {
 			args := make([]Type, len(td.TypeParams))
 			for i, tp := range td.TypeParams {
@@ -1041,6 +1347,10 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 			}
 			return TypeBool
 		case "-":
+			uk := inner.UnwrapTaint().Kind
+			if uk != "int" && uk != "float" && uk != "duration" && uk != "cost" && uk != "any" {
+				c.errf(e.Span, "unary operator - requires Int or Float, got %s", inner.String())
+			}
 			return inner
 		default:
 			return inner
@@ -1069,19 +1379,35 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		lt := c.checkExpr(e.Left)
 		rt := c.checkExpr(e.Right)
 		tainted := lt.Tainted || rt.Tainted
+		lu := lt.UnwrapTaint()
+		ru := rt.UnwrapTaint()
 		var res Type
 		switch e.Op {
-		case "==", "!=", "<", "<=", ">", ">=", "&&", "||":
+		case "==", "!=":
+			if lu.Kind != "any" && ru.Kind != "any" && !(isNumericKind(lu.Kind) && isNumericKind(ru.Kind)) &&
+				!c.assignable(lu, ru) && !c.assignable(ru, lu) {
+				c.errf(e.Span, "cannot compare %s and %s with %s", lt.String(), rt.String(), e.Op)
+			}
+			res = TypeBool
+		case "<", "<=", ">", ">=":
+			orderedCompat := lu.Kind == "any" || ru.Kind == "any" ||
+				(isNumericKind(lu.Kind) && isNumericKind(ru.Kind)) ||
+				(lu.Kind == ru.Kind && (lu.Kind == "str" || lu.Kind == "duration" || lu.Kind == "cost"))
+			if !orderedCompat {
+				c.errf(e.Span, "operator %s requires comparable ordered operands (Int, Float, Str, Duration, Cost), got %s and %s", e.Op, lt.String(), rt.String())
+			}
+			res = TypeBool
+		case "&&", "||":
+			if (lu.Kind != "bool" && lu.Kind != "any") || (ru.Kind != "bool" && ru.Kind != "any") {
+				c.errf(e.Span, "logical operator %s requires Bool operands, got %s and %s", e.Op, lt.String(), rt.String())
+			}
 			res = TypeBool
 		case "..", "..=":
-			lu := lt.UnwrapTaint()
-			ru := rt.UnwrapTaint()
 			if (lu.Kind != "int" && lu.Kind != "any") || (ru.Kind != "int" && ru.Kind != "any") {
 				c.errf(e.Span, "range operator %s expects Int operands, got %s and %s", e.Op, lt.String(), rt.String())
 			}
 			res = ListOf(TypeInt)
 		case "in":
-			ru := rt.UnwrapTaint()
 			switch ru.Kind {
 			case "list":
 				if ru.Elem != nil && !c.assignable(lt.UnwrapTaint(), *ru.Elem) {
@@ -1092,7 +1418,7 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 					c.errf(e.Span, "cannot test key membership of %s in %s", lt.String(), rt.String())
 				}
 			case "str":
-				if lt.UnwrapTaint().Kind != "str" && lt.Kind != "any" {
+				if lu.Kind != "str" && lu.Kind != "any" {
 					c.errf(e.Span, "substring check with in expects Str, got %s", lt.String())
 				}
 			case "any":
@@ -1101,19 +1427,48 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 			}
 			return TypeBool
 		case "+":
-			if lt.UnwrapTaint().Kind == "str" || rt.UnwrapTaint().Kind == "str" {
+			if lu.Kind == "str" || ru.Kind == "str" {
 				res = TypeStr
-			} else if lt.UnwrapTaint().Kind == "float" || rt.UnwrapTaint().Kind == "float" {
-				res = TypeFloat
+			} else if lu.Kind == "any" || ru.Kind == "any" {
+				res = TypeAny
+			} else if isNumericKind(lu.Kind) && isNumericKind(ru.Kind) {
+				if lu.Kind == "float" || ru.Kind == "float" {
+					res = TypeFloat
+				} else {
+					res = TypeInt
+				}
+			} else if lu.Kind == ru.Kind && (lu.Kind == "duration" || lu.Kind == "cost") {
+				res = lu
 			} else {
-				res = lt.UnwrapTaint()
+				c.errf(e.Span, "operator + cannot be applied to %s and %s", lt.String(), rt.String())
+				res = TypeAny
 			}
-		case "-", "*", "/", "%":
-			if lt.UnwrapTaint().Kind == "float" || rt.UnwrapTaint().Kind == "float" {
-				res = TypeFloat
+		case "-", "*", "/":
+			if lu.Kind == "any" || ru.Kind == "any" {
+				if lu.Kind == "float" || ru.Kind == "float" {
+					res = TypeFloat
+				} else if lu.Kind != "any" {
+					res = lu
+				} else {
+					res = ru
+				}
+			} else if isNumericKind(lu.Kind) && isNumericKind(ru.Kind) {
+				if lu.Kind == "float" || ru.Kind == "float" {
+					res = TypeFloat
+				} else {
+					res = TypeInt
+				}
+			} else if lu.Kind == ru.Kind && (lu.Kind == "duration" || lu.Kind == "cost") {
+				res = lu
 			} else {
-				res = TypeInt
+				c.errf(e.Span, "operator %s requires numeric operands, got %s and %s", e.Op, lt.String(), rt.String())
+				res = TypeAny
 			}
+		case "%":
+			if (lu.Kind != "int" && lu.Kind != "any") || (ru.Kind != "int" && ru.Kind != "any") {
+				c.errf(e.Span, "operator %% requires Int operands, got %s and %s", lt.String(), rt.String())
+			}
+			res = TypeInt
 		default:
 			res = TypeAny
 		}
@@ -1147,27 +1502,34 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 				return ft
 			}
 			if qed, ok := c.prog.QualifiedEnums[targetT.Name+"."+e.Field]; ok {
-				c.checkVisibility("enum", qed.Name, e.Span)
-				return Type{Kind: "enum_type", Name: qed.Name}
+				c.checkEnumDeclVisibility(qed, e.Span)
+				return Type{Kind: "enum_type", Name: qed.Name, Module: targetT.Name}
 			}
 			c.errf(e.Span, "module %q has no exported member %q", targetT.Name, e.Field)
 			return TypeAny
 		}
 		if targetT.Kind == "enum_type" {
-			if ed, ok := c.prog.Enums[targetT.Name]; ok {
-				c.checkVisibility("enum", ed.Name, e.Span)
+			var ed *ast.EnumDecl
+			if targetT.Module != "" {
+				ed = c.prog.QualifiedEnums[targetT.Module+"."+targetT.Name]
+			}
+			if ed == nil {
+				ed = c.resolveEnumByName(targetT.Name)
+			}
+			if ed != nil {
+				c.checkEnumDeclVisibility(ed, e.Span)
 				for _, v := range ed.Variants {
 					if v.Name == e.Field {
-						c.prog.ResolvedEnums[e] = ed.Name
+						c.prog.ResolvedEnums[e] = c.prog.CanonicalEnumName(ed)
 						args := make([]Type, len(ed.TypeParams))
 						for i := range args {
 							args[i] = TypeAny
 						}
-						return Type{Kind: "enum", Name: ed.Name, Args: args}
+						return Type{Kind: "enum", Name: ed.Name, Module: c.prog.EnumModule[ed], Args: args}
 					}
 				}
 				c.errf(e.Span, "enum %q has no variant %q", ed.Name, e.Field)
-				return Type{Kind: "enum", Name: ed.Name}
+				return Type{Kind: "enum", Name: ed.Name, Module: c.prog.EnumModule[ed]}
 			}
 		}
 		if targetT.Tainted {
@@ -1247,40 +1609,55 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		return okType
 
 	case *ast.IfExpr:
+		wantValue := !c.stmtDiscard
 		condT := c.checkExpr(e.Cond)
 		if condT.UnwrapTaint().Kind != "bool" && condT.Kind != "any" {
 			c.errf(e.Cond.GetSpan(), "if condition must be Bool, got %s", condT.String())
 		}
 		savedEnv := c.cloneEnv()
-		thenT := TypeVoid
-		for i, st := range e.Then {
-			t := c.checkStmt(st)
-			if i == len(e.Then)-1 {
-				thenT = t
-			}
-		}
-		c.env = savedEnv
-		elseT := thenT
-		if len(e.Else) > 0 {
-			for i, st := range e.Else {
-				t := c.checkStmt(st)
-				if i == len(e.Else)-1 {
-					elseT = t
-				}
-			}
+		if len(e.Else) == 0 {
+			c.checkBlock(e.Then, false)
 			c.env = savedEnv
+			if wantValue {
+				c.errf(e.Span, "if expression used as a value must have an else branch")
+			}
+			return TypeVoid
 		}
-		if thenT.Tainted || elseT.Tainted {
-			return TaintedOf(thenT.UnwrapTaint())
+		thenT, thenTerm := c.checkBlock(e.Then, wantValue)
+		c.env = savedEnv
+		elseT, elseTerm := c.checkBlock(e.Else, wantValue)
+		c.env = savedEnv
+		if !wantValue {
+			return TypeVoid
 		}
-		return thenT
+		if thenTerm && !elseTerm {
+			return elseT
+		}
+		if !thenTerm && elseTerm {
+			return thenT
+		}
+		unified, ok := c.unifyTypesStrict(thenT, elseT)
+		if !ok {
+			c.errf(e.Span, "if branches have incompatible types: %s and %s", thenT.String(), elseT.String())
+			return TypeAny
+		}
+		return unified
 
 	case *ast.MatchExpr:
+		wantValue := !c.stmtDiscard
 		subjT := c.checkExpr(e.Subject)
 		subjUnwrapped := subjT.UnwrapTaint()
 		var enumDecl *ast.EnumDecl
 		if subjUnwrapped.Kind == "enum" {
-			enumDecl = c.prog.Enums[subjUnwrapped.Name]
+			if subjUnwrapped.Module != "" {
+				enumDecl = c.prog.QualifiedEnums[subjUnwrapped.Module+"."+subjUnwrapped.Name]
+			}
+			if enumDecl == nil {
+				enumDecl = c.resolveEnumByName(subjUnwrapped.Name)
+			}
+			if enumDecl != nil {
+				c.prog.ResolvedEnums[e] = c.prog.CanonicalEnumName(enumDecl)
+			}
 		}
 		coveredVariants := make(map[string]bool)
 		hasWildcard := false
@@ -1288,15 +1665,21 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		coveredFalse := false
 
 		res := TypeVoid
-		for i, arm := range e.Arms {
+		haveRes := false
+		divRes := TypeVoid
+		haveDiv := false
+		for _, arm := range e.Arms {
 			saved := c.cloneEnv()
 			if arm.Pattern == "_" {
 				if arm.Guard == nil {
 					hasWildcard = true
 				}
 			} else if enumDecl != nil && arm.LitKind == "" {
-				if arm.EnumName != "" && arm.EnumName != enumDecl.Name {
-					c.errf(arm.Span, "match pattern enum %q does not match subject enum %q", arm.EnumName, enumDecl.Name)
+				if arm.EnumName != "" {
+					patEnum := c.resolveEnumByName(arm.EnumName)
+					if patEnum == nil || patEnum != enumDecl {
+						c.errf(arm.Span, "match pattern enum %q does not match subject enum %q", arm.EnumName, enumDecl.Name)
+					}
 				}
 				var matchedVariant *ast.EnumVariant
 				for idx := range enumDecl.Variants {
@@ -1375,24 +1758,38 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 			}
 
 			var at Type
+			armDiv := false
 			if len(arm.Stmts) > 0 {
-				at = TypeVoid
-				for si, st := range arm.Stmts {
-					t := c.checkStmt(st)
-					if si == len(arm.Stmts)-1 {
-						at = t
+				at, armDiv = c.checkBlock(arm.Stmts, wantValue)
+			} else if wantValue {
+				at = c.checkExpr(arm.Body)
+			} else {
+				at = c.checkExprWithMode(arm.Body, false)
+			}
+			if wantValue {
+				if armDiv {
+					if !haveDiv {
+						divRes = at
+						haveDiv = true
+					} else if merged, ok := c.unifyTypesStrict(divRes, at); ok {
+						divRes = merged
 					}
-					if _, isRet := st.(*ast.ReturnStmt); isRet {
-						at = t
+				} else if !haveRes {
+					res = at
+					haveRes = true
+				} else {
+					merged, ok := c.unifyTypesStrict(res, at)
+					if !ok {
+						c.errf(arm.Span, "match arm type %s is incompatible with previous arm type %s", at.String(), res.String())
+					} else {
+						res = merged
 					}
 				}
-			} else {
-				at = c.checkExpr(arm.Body)
-			}
-			if i == 0 {
-				res = at
 			}
 			c.env = saved
+		}
+		if wantValue && !haveRes && haveDiv {
+			res = divRes
 		}
 
 		if enumDecl != nil && !hasWildcard {
@@ -1420,15 +1817,58 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 	}
 }
 
+func (c *checker) checkCallFuncType(call *ast.CallExpr, fnType Type, argTypes []Type, label string) Type {
+	unwrapped := fnType.UnwrapTaint()
+	if unwrapped.Kind == "any" {
+		if fnType.Tainted {
+			return TaintedOf(TypeAny)
+		}
+		return TypeAny
+	}
+	if unwrapped.Kind != "func" {
+		c.errf(call.Span, "cannot call non-function value %s of type %s", label, fnType.String())
+		return TypeAny
+	}
+	if len(unwrapped.Params) > 0 || unwrapped.Return != nil {
+		if len(argTypes) != len(unwrapped.Params) {
+			c.errf(call.Span, "function value %s expects %d arguments, got %d", label, len(unwrapped.Params), len(argTypes))
+		} else {
+			for i, pt := range unwrapped.Params {
+				if !c.assignable(argTypes[i], pt) {
+					c.errf(call.Args[i].GetSpan(), "argument %d of %s expects %s, got %s", i+1, label, pt.String(), argTypes[i].String())
+				}
+			}
+		}
+	}
+	ret := TypeAny
+	if unwrapped.Return != nil {
+		ret = *unwrapped.Return
+	}
+	if fnType.Tainted {
+		return TaintedOf(ret)
+	}
+	return ret
+}
+
 func (c *checker) checkCall(call *ast.CallExpr) Type {
 	name := calleeName(call.Callee)
+
+	if name == "" {
+		calleeT := c.checkExpr(call.Callee)
+		argTypes := make([]Type, len(call.Args))
+		for i, arg := range call.Args {
+			argTypes[i] = c.checkExpr(arg)
+		}
+		c.prog.DynamicCalls[call] = true
+		return c.checkCallFuncType(call, calleeT, argTypes, "<expr>")
+	}
 
 	// Enum variant constructor: e.g. Outcome.Ok(...) or core.Option.Some(...)
 	if lastDot := strings.LastIndexByte(name, '.'); lastDot > 0 {
 		enumRef, variant := name[:lastDot], name[lastDot+1:]
 		if ed := c.resolveEnumByName(enumRef); ed != nil {
-			c.checkVisibility("enum", ed.Name, call.Span)
-			c.prog.ResolvedCalls[call] = ed.Name + "." + variant
+			c.checkEnumDeclVisibility(ed, call.Span)
+			c.prog.ResolvedCalls[call] = c.prog.CanonicalEnumName(ed) + "." + variant
 			argTypes := make([]Type, len(call.Args))
 			for i, arg := range call.Args {
 				argTypes[i] = c.checkExpr(arg)
@@ -1450,7 +1890,7 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 							}
 						}
 						for i, ftRef := range v.Fields {
-							ft := c.resolveTypeRefWithSubst(ftRef, call.Span, enumSubst)
+							ft := c.resolveTypeRefInMod(c.prog.EnumModule[ed], ftRef, call.Span, enumSubst)
 							if !c.assignable(argTypes[i], ft) {
 								c.errf(call.Args[i].GetSpan(), "variant %s.%s argument %d expects %s, got %s", ed.Name, variant, i+1, ft.String(), argTypes[i].String())
 							}
@@ -1476,33 +1916,31 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 
 	// Calling a locally bound closure/function value
 	if localT, isLocal := c.env[name]; isLocal && localT.Kind == "func" {
-		if len(localT.Params) > 0 || localT.Return != nil {
-			if len(argTypes) != len(localT.Params) {
-				c.errf(call.Span, "function value %q expects %d arguments, got %d", name, len(localT.Params), len(argTypes))
-			} else {
-				for i, pt := range localT.Params {
-					if !c.assignable(argTypes[i], pt) {
-						c.errf(call.Args[i].GetSpan(), "argument %d of %q expects %s, got %s", i+1, name, pt.String(), argTypes[i].String())
-					}
-				}
+		return c.checkCallFuncType(call, localT, argTypes, fmt.Sprintf("%q", name))
+	}
+
+	builtinName := name
+	if lastDot := strings.LastIndexByte(name, '.'); lastDot > 0 {
+		modAlias, fnPart := name[:lastDot], name[lastDot+1:]
+		if modPath, ok := c.resolveModuleAlias(modAlias); ok && modPath == "std.core" {
+			switch fnPart {
+			case "str_len", "to_str", "contains_str", "json_encode_value", "console_print":
+				builtinName = fnPart
+				c.prog.ResolvedCalls[call] = fnPart
 			}
 		}
-		if localT.Return != nil {
-			return *localT.Return
-		}
-		return TypeAny
 	}
 
 	// Pure built-in functions and higher-order collection combinators
-	switch name {
-	case "len":
+	switch builtinName {
+	case "len", "str_len":
 		if len(argTypes) != 1 {
-			c.errf(call.Span, "len expects 1 argument, got %d", len(argTypes))
+			c.errf(call.Span, "%s expects 1 argument, got %d", builtinName, len(argTypes))
 		}
 		return TypeInt
-	case "str":
+	case "str", "to_str":
 		if len(argTypes) != 1 {
-			c.errf(call.Span, "str expects 1 argument, got %d", len(argTypes))
+			c.errf(call.Span, "%s expects 1 argument, got %d", builtinName, len(argTypes))
 			return TypeStr
 		}
 		if argTypes[0].Tainted {
@@ -1550,7 +1988,7 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 			return TaintedOf(ListOf(TypeStr))
 		}
 		return ListOf(TypeStr)
-	case "starts_with", "ends_with", "contains", "has_key":
+	case "starts_with", "ends_with", "contains", "contains_str", "has_key":
 		return TypeBool
 	case "keys":
 		return ListOf(TypeStr)
@@ -1569,7 +2007,7 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 			return TaintedOf(TypeStr)
 		}
 		return TypeStr
-	case "json_encode":
+	case "json_encode", "json_encode_value":
 		if len(argTypes) > 0 && argTypes[0].Tainted {
 			return TaintedOf(TypeStr)
 		}
@@ -1629,10 +2067,10 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 	}
 
 	// Built-in effectful host primitives
-	switch name {
-	case "io.print", "io.println":
+	switch builtinName {
+	case "io.print", "io.println", "console_print":
 		c.requireEffect(call, []string{"io.write", "io.print", "io"}, false)
-		c.rejectTaintedArgs(call, argTypes, name)
+		c.rejectTaintedArgs(call, argTypes, builtinName)
 		return TypeVoid
 	case "net.fetch":
 		c.requireEffect(call, []string{"net.read", "net"}, true)
@@ -1728,6 +2166,13 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 	// User-declared function (`fn`, `fx`, `workflow`), including module-qualified imports.
 	target, ok, errMsg := c.resolveFuncTarget(name)
 	if !ok {
+		if fe, isField := call.Callee.(*ast.FieldExpr); isField && errMsg == "" {
+			if _, isLocalBase := c.env[rootIdentName(fe.Target)]; isLocalBase {
+				fieldType := c.checkExpr(fe)
+				c.prog.DynamicCalls[call] = true
+				return c.checkCallFuncType(call, fieldType, argTypes, fmt.Sprintf("%q", name))
+			}
+		}
 		if errMsg != "" {
 			c.errf(call.Span, "%s", errMsg)
 		} else {
@@ -1770,14 +2215,14 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 			}
 		}
 		for i, param := range target.Params {
-			pt := c.resolveTypeRefWithSubst(param.Type, param.Span, fnSubst)
+			pt := c.resolveTypeRefInMod(c.prog.FuncModule[target], param.Type, param.Span, fnSubst)
 			if !c.assignable(argTypes[i], pt) {
 				c.errf(call.Args[i].GetSpan(), "argument %q of %q expects %s, got %s", param.Name, target.Name, pt.String(), argTypes[i].String())
 			}
 		}
 	}
 
-	return c.resolveTypeRefWithSubst(target.ReturnType, target.Span, fnSubst)
+	return c.resolveTypeRefInMod(c.prog.FuncModule[target], target.ReturnType, target.Span, fnSubst)
 }
 
 func (c *checker) requireEffect(call *ast.CallExpr, accepted []string, readSafe bool) *ast.CapDecl {
@@ -1810,6 +2255,16 @@ func (c *checker) rejectTaintedArgs(call *ast.CallExpr, argTypes []Type, op stri
 
 func (c *checker) resolveTypeRef(ref ast.TypeRef, span lexer.Span) Type {
 	return c.resolveTypeRefWithSubst(ref, span, nil)
+}
+
+func (c *checker) resolveTypeRefInMod(mod string, ref ast.TypeRef, span lexer.Span, subst map[string]Type) Type {
+	saved := c.overrideMod
+	if mod != "" {
+		c.overrideMod = mod
+	}
+	t := c.resolveTypeRefWithSubst(ref, span, subst)
+	c.overrideMod = saved
+	return t
 }
 
 func (c *checker) resolveTypeRefWithSubst(ref ast.TypeRef, span lexer.Span, subst map[string]Type) Type {
@@ -1872,7 +2327,7 @@ func (c *checker) resolveTypeRefWithSubst(ref ast.TypeRef, span lexer.Span, subs
 		return Type{Kind: "struct", Name: "Record", Fields: fields}
 	default:
 		if td := c.resolveTypeByName(ref.Name); td != nil {
-			c.checkVisibility("type", td.Name, span)
+			c.checkTypeDeclVisibility(td, span)
 			if len(td.TypeParams) == 0 && len(ref.Args) > 0 {
 				c.errf(span, "type %q does not accept type arguments", td.Name)
 			} else if len(td.TypeParams) > 0 && len(ref.Args) > 0 && len(ref.Args) != len(td.TypeParams) {
@@ -1888,13 +2343,14 @@ func (c *checker) resolveTypeRefWithSubst(ref ast.TypeRef, span lexer.Span, subs
 				childSubst[tp] = at
 				args[i] = at
 			}
-			t := c.resolveTypeRefWithSubst(td.Alias, td.Span, childSubst)
+			t := c.resolveTypeRefInMod(c.prog.TypeModule[td], td.Alias, td.Span, childSubst)
 			t.Name = td.Name
+			t.Module = c.prog.TypeModule[td]
 			t.Args = args
 			return t
 		}
 		if ed := c.resolveEnumByName(ref.Name); ed != nil {
-			c.checkVisibility("enum", ed.Name, span)
+			c.checkEnumDeclVisibility(ed, span)
 			if len(ed.TypeParams) == 0 && len(ref.Args) > 0 {
 				c.errf(span, "enum %q does not accept type arguments", ed.Name)
 			} else if len(ed.TypeParams) > 0 && len(ref.Args) > 0 && len(ref.Args) != len(ed.TypeParams) {
@@ -1908,7 +2364,7 @@ func (c *checker) resolveTypeRefWithSubst(ref ast.TypeRef, span lexer.Span, subs
 					args[i] = TypeAny
 				}
 			}
-			return Type{Kind: "enum", Name: ed.Name, Args: args}
+			return Type{Kind: "enum", Name: ed.Name, Module: c.prog.EnumModule[ed], Args: args}
 		}
 		c.errf(span, "unknown type %q", ref.Name)
 		return TypeAny
@@ -1942,36 +2398,127 @@ func (c *checker) isModulePrefix(prefix string) bool {
 }
 
 func (c *checker) resolveEnumByName(name string) *ast.EnumDecl {
-	if ed, ok := c.prog.Enums[name]; ok {
-		return ed
-	}
 	if dot := strings.LastIndexByte(name, '.'); dot > 0 {
 		modAlias, enumName := name[:dot], name[dot+1:]
 		if modPath, ok := c.resolveModuleAlias(modAlias); ok {
 			return c.prog.QualifiedEnums[modPath+"."+enumName]
 		}
+		if qed, ok := c.prog.QualifiedEnums[name]; ok {
+			return qed
+		}
+		return nil
+	}
+	if c.overrideMod != "" {
+		if qed, ok := c.prog.QualifiedEnums[c.overrideMod+"."+name]; ok {
+			return qed
+		}
+	}
+	if c.currentFile != nil {
+		if curMod := moduleNameOfFile(c.currentFile); curMod != "" {
+			if qed, ok := c.prog.QualifiedEnums[curMod+"."+name]; ok {
+				return qed
+			}
+		}
+	}
+	if !c.prog.EnumAmb[name] {
+		if ed, ok := c.prog.Enums[name]; ok {
+			return ed
+		}
+		return nil
+	}
+	if c.currentFile != nil {
+		var pubMatch *ast.EnumDecl
+		var privMatch *ast.EnumDecl
+		for _, imp := range c.currentFile.Imports {
+			if qed, ok := c.prog.QualifiedEnums[imp.Path+"."+name]; ok {
+				if qed.Pub {
+					if pubMatch != nil && pubMatch != qed {
+						return nil
+					}
+					pubMatch = qed
+				} else if privMatch == nil {
+					privMatch = qed
+				}
+			}
+		}
+		if pubMatch != nil {
+			return pubMatch
+		}
+		return privMatch
 	}
 	return nil
 }
 
 func (c *checker) resolveTypeByName(name string) *ast.TypeDecl {
-	if td, ok := c.prog.Types[name]; ok {
-		return td
-	}
 	if dot := strings.LastIndexByte(name, '.'); dot > 0 {
 		modAlias, typeName := name[:dot], name[dot+1:]
 		if modPath, ok := c.resolveModuleAlias(modAlias); ok {
 			return c.prog.QualifiedTypes[modPath+"."+typeName]
 		}
+		if qtd, ok := c.prog.QualifiedTypes[name]; ok {
+			return qtd
+		}
+		return nil
+	}
+	if c.overrideMod != "" {
+		if qtd, ok := c.prog.QualifiedTypes[c.overrideMod+"."+name]; ok {
+			return qtd
+		}
+	}
+	if c.currentFile != nil {
+		if curMod := moduleNameOfFile(c.currentFile); curMod != "" {
+			if qtd, ok := c.prog.QualifiedTypes[curMod+"."+name]; ok {
+				return qtd
+			}
+		}
+	}
+	if !c.prog.TypeAmb[name] {
+		if td, ok := c.prog.Types[name]; ok {
+			return td
+		}
+		return nil
+	}
+	if c.currentFile != nil {
+		var pubMatch *ast.TypeDecl
+		var privMatch *ast.TypeDecl
+		for _, imp := range c.currentFile.Imports {
+			if qtd, ok := c.prog.QualifiedTypes[imp.Path+"."+name]; ok {
+				if qtd.Pub {
+					if pubMatch != nil && pubMatch != qtd {
+						return nil
+					}
+					pubMatch = qtd
+				} else if privMatch == nil {
+					privMatch = qtd
+				}
+			}
+		}
+		if pubMatch != nil {
+			return pubMatch
+		}
+		return privMatch
 	}
 	return nil
 }
 
 func unifyType(param ast.TypeRef, arg Type, typeParams map[string]bool, subst map[string]Type) {
+	unwrapped := arg.UnwrapTaint()
+	if param.IsFunc {
+		if unwrapped.Kind == "func" {
+			if len(param.Params) == len(unwrapped.Params) {
+				for i, pt := range param.Params {
+					unifyType(pt, unwrapped.Params[i], typeParams, subst)
+				}
+			}
+			if param.Return != nil && unwrapped.Return != nil {
+				unifyType(*param.Return, *unwrapped.Return, typeParams, subst)
+			}
+		}
+		return
+	}
 	if param.Name == "" {
 		return
 	}
-	unwrapped := arg.UnwrapTaint()
 	if typeParams[param.Name] {
 		if prev, exists := subst[param.Name]; !exists || prev.Kind == "any" {
 			subst[param.Name] = arg
@@ -2037,6 +2584,9 @@ func (c *checker) assignable(from, to Type) bool {
 		if from.Name != to.Name {
 			return from.Name == "Record" || to.Name == "Record" || from.Name == "Struct" || to.Name == "Struct"
 		}
+		if from.Module != "" && to.Module != "" && from.Module != to.Module {
+			return false
+		}
 		if len(from.Args) > 0 && len(to.Args) > 0 && len(from.Args) == len(to.Args) {
 			for i := range from.Args {
 				if !c.assignable(from.Args[i], to.Args[i]) {
@@ -2048,6 +2598,9 @@ func (c *checker) assignable(from, to Type) bool {
 	}
 	if from.Kind == "enum" && to.Kind == "enum" {
 		if from.Name != to.Name {
+			return false
+		}
+		if from.Module != "" && to.Module != "" && from.Module != to.Module {
 			return false
 		}
 		if len(from.Args) > 0 && len(to.Args) > 0 && len(from.Args) == len(to.Args) {
@@ -2088,10 +2641,11 @@ func (c *checker) funcDeclType(fn *ast.FuncDecl) Type {
 	for _, tp := range fn.TypeParams {
 		subst[tp] = TypeAny
 	}
+	fnMod := c.prog.FuncModule[fn]
 	for i, p := range fn.Params {
-		params[i] = c.resolveTypeRefWithSubst(p.Type, p.Span, subst)
+		params[i] = c.resolveTypeRefInMod(fnMod, p.Type, p.Span, subst)
 	}
-	ret := c.resolveTypeRefWithSubst(fn.ReturnType, fn.Span, subst)
+	ret := c.resolveTypeRefInMod(fnMod, fn.ReturnType, fn.Span, subst)
 	return FuncOf(params, ret)
 }
 
@@ -2192,4 +2746,69 @@ func calleeName(expr ast.Expr) string {
 	default:
 		return ""
 	}
+}
+
+func rootIdentName(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.IdentExpr:
+		return e.Name
+	case *ast.FieldExpr:
+		return rootIdentName(e.Target)
+	default:
+		return ""
+	}
+}
+
+func isNumericKind(kind string) bool {
+	return kind == "int" || kind == "float"
+}
+
+func hasMoreSpecificType(candidate, current Type) bool {
+	if current.Kind == "any" && candidate.Kind != "any" {
+		return true
+	}
+	if candidate.Kind == "list" && current.Kind == "list" && candidate.Elem != nil && current.Elem != nil {
+		return hasMoreSpecificType(*candidate.Elem, *current.Elem)
+	}
+	if candidate.Kind == "map" && current.Kind == "map" {
+		if candidate.Key != nil && current.Key != nil && hasMoreSpecificType(*candidate.Key, *current.Key) {
+			return true
+		}
+		if candidate.Elem != nil && current.Elem != nil && hasMoreSpecificType(*candidate.Elem, *current.Elem) {
+			return true
+		}
+	}
+	if len(candidate.Args) > 0 && len(candidate.Args) == len(current.Args) {
+		for i := range candidate.Args {
+			if hasMoreSpecificType(candidate.Args[i], current.Args[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *checker) unifyTypesStrict(a, b Type) (Type, bool) {
+	aTainted, bTainted := a.Tainted, b.Tainted
+	ab, bb := a.UnwrapTaint(), b.UnwrapTaint()
+	var unified Type
+	switch {
+	case ab.Kind == "any" && bb.Kind != "any":
+		unified = bb
+	case bb.Kind == "any" && ab.Kind != "any":
+		unified = ab
+	case c.assignable(ab, bb):
+		unified = bb
+		if ab.Kind != "any" && c.assignable(bb, ab) && hasMoreSpecificType(ab, bb) {
+			unified = ab
+		}
+	case c.assignable(bb, ab):
+		unified = ab
+	default:
+		return TypeAny, false
+	}
+	if aTainted || bTainted {
+		unified = TaintedOf(unified)
+	}
+	return unified, true
 }

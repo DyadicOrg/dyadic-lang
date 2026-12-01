@@ -68,6 +68,8 @@ type wasmFunc struct {
 	ListMinIdx         uint32
 	ListMaxIdx         uint32
 	ListReverseIdx     uint32
+	StrCmpIdx          uint32
+	ListConcatIdx      uint32
 	BlockDepth         int
 	Loops              []wasmLoopFrame
 }
@@ -191,6 +193,8 @@ func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 	listMinIdx := uint32(len(fns) + 13)
 	listMaxIdx := uint32(len(fns) + 14)
 	listReverseIdx := uint32(len(fns) + 15)
+	strCmpIdx := uint32(len(fns) + 16)
+	listConcatIdx := uint32(len(fns) + 17)
 
 	for i, f := range fns {
 		funcIndex[f.Name] = uint32(i)
@@ -222,6 +226,8 @@ func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 			ListMinIdx:         listMinIdx,
 			ListMaxIdx:         listMaxIdx,
 			ListReverseIdx:     listReverseIdx,
+			StrCmpIdx:          strCmpIdx,
+			ListConcatIdx:      listConcatIdx,
 		}
 		for _, p := range f.Params {
 			slot := uint32(len(wf.Locals))
@@ -238,7 +244,7 @@ func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 	helperType1Idx := uint32(len(compiled) + 1)
 	helperType3Idx := uint32(len(compiled) + 2)
 	if needMemory {
-		totalFuncs += 16
+		totalFuncs += 18
 	}
 
 	// 1. Type Section (id = 1)
@@ -306,6 +312,8 @@ func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 		writeULEB128(&fnSec, uint64(helperType1Idx)) // __list_min
 		writeULEB128(&fnSec, uint64(helperType1Idx)) // __list_max
 		writeULEB128(&fnSec, uint64(helperType1Idx)) // __list_reverse
+		writeULEB128(&fnSec, uint64(helperType2Idx)) // __str_cmp
+		writeULEB128(&fnSec, uint64(helperType2Idx)) // __list_concat
 	}
 
 	// 3. Memory Section (id = 5) & Global Section (id = 6) if strings enabled
@@ -399,6 +407,8 @@ func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 			emitListExtremumHelper(false),
 			emitListExtremumHelper(true),
 			emitListReverseHelper(allocIdx),
+			emitStrCmpHelper(),
+			emitListConcatHelper(allocIdx),
 		} {
 			writeULEB128(&codeSec, uint64(len(helperBytes)))
 			codeSec.Write(helperBytes)
@@ -438,6 +448,63 @@ func wasmTypeOf(dyType string) byte {
 	return wasmTypeI64
 }
 
+func typeArgsOf(dyType string) []string {
+	s := strings.TrimSpace(dyType)
+	lt := strings.IndexByte(s, '<')
+	gt := strings.LastIndexByte(s, '>')
+	if lt < 0 || gt <= lt {
+		return nil
+	}
+	inner := s[lt+1 : gt]
+	var out []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '<':
+			depth++
+		case '>':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				if part := strings.TrimSpace(inner[start:i]); part != "" {
+					out = append(out, part)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if part := strings.TrimSpace(inner[start:]); part != "" {
+		out = append(out, part)
+	}
+	return out
+}
+
+func listElemKind(kind string) string {
+	if strings.HasPrefix(kind, "list:") {
+		return strings.TrimPrefix(kind, "list:")
+	}
+	return ""
+}
+
+func enumNameOfKind(kind string) string {
+	rest := strings.TrimPrefix(kind, "enum:")
+	if idx := strings.IndexByte(rest, ':'); idx >= 0 {
+		return rest[:idx]
+	}
+	return rest
+}
+
+func enumInnerKind(kind string) string {
+	rest := strings.TrimPrefix(kind, "enum:")
+	if idx := strings.IndexByte(rest, ':'); idx >= 0 {
+		return rest[idx+1:]
+	}
+	return ""
+}
+
 func semanticKindOf(dyType string, typeByName map[string]ir.IRType, enumByName map[string]ir.IREnum) string {
 	switch dyType {
 	case "Float":
@@ -449,12 +516,18 @@ func semanticKindOf(dyType string, typeByName map[string]ir.IRType, enumByName m
 	}
 	base := baseTypeName(dyType)
 	if base == "List" {
+		if targs := typeArgsOf(dyType); len(targs) >= 1 {
+			return "list:" + semanticKindOf(targs[0], typeByName, enumByName)
+		}
 		return "list"
 	}
 	if _, ok := typeByName[base]; ok {
 		return "struct:" + base
 	}
 	if _, ok := enumByName[base]; ok {
+		if targs := typeArgsOf(dyType); len(targs) >= 1 {
+			return "enum:" + base + ":" + semanticKindOf(targs[0], typeByName, enumByName)
+		}
 		return "enum:" + base
 	}
 	return "i64"
@@ -677,7 +750,7 @@ func exprCallsAvailable(e ir.IRExpr, eligible map[string]ir.IRFunction, variants
 			}
 		}
 		switch e.Name {
-		case "len", "int", "float", "str", "push", "range", "contains", "starts_with", "ends_with", "slice", "sum", "min", "max", "reverse":
+		case "len", "str_len", "int", "float", "str", "to_str", "push", "range", "contains", "contains_str", "starts_with", "ends_with", "slice", "sum", "min", "max", "reverse", "concat":
 			return true
 		default:
 			if _, ok := eligible[e.Name]; ok {
@@ -759,7 +832,7 @@ func scanExprStringsAndHeap(e ir.IRExpr, intern func(string)) bool {
 		}
 	case "call":
 		switch e.Name {
-		case "str", "push", "range", "contains", "starts_with", "ends_with", "slice", "sum", "min", "max", "reverse":
+		case "str", "to_str", "push", "range", "contains", "contains_str", "starts_with", "ends_with", "slice", "sum", "min", "max", "reverse", "concat":
 			found = true
 		default:
 			if strings.Contains(e.Name, ".") {
@@ -909,11 +982,14 @@ func inferExprKind(wf *wasmFunc, expr ir.IRExpr) string {
 			return "i64"
 		}
 	case "list":
+		if len(expr.Args) > 0 {
+			return "list:" + inferExprKind(wf, expr.Args[0])
+		}
 		return "list"
 	case "struct":
 		return "struct:" + expr.Name
 	case "enum_unit":
-		if dot := strings.IndexByte(expr.Name, '.'); dot > 0 {
+		if dot := strings.LastIndexByte(expr.Name, '.'); dot > 0 {
 			return "enum:" + expr.Name[:dot]
 		}
 		return "i64"
@@ -933,28 +1009,51 @@ func inferExprKind(wf *wasmFunc, expr ir.IRExpr) string {
 		}
 		return "i64"
 	case "index":
+		if len(expr.Args) > 0 {
+			if elem := listElemKind(inferExprKind(wf, expr.Args[0])); elem != "" {
+				return elem
+			}
+		}
 		return "i64"
 	case "call":
 		switch expr.Name {
-		case "len", "int", "sum", "min", "max":
+		case "len", "str_len", "int", "sum", "min", "max":
 			return "i64"
-		case "contains", "starts_with", "ends_with":
+		case "contains", "contains_str", "starts_with", "ends_with":
 			return "bool"
 		case "float":
 			return "f64"
-		case "str":
+		case "str", "to_str":
 			return "str"
-		case "push", "range", "reverse":
+		case "concat":
+			if len(expr.Args) > 0 {
+				return inferExprKind(wf, expr.Args[0])
+			}
+			return "str"
+		case "push":
+			if len(expr.Args) >= 2 {
+				k0 := inferExprKind(wf, expr.Args[0])
+				if k0 == "list" || k0 == "i64" {
+					return "list:" + inferExprKind(wf, expr.Args[1])
+				}
+				return k0
+			}
 			return "list"
-		case "slice":
+		case "range":
+			return "list:i64"
+		case "reverse", "slice":
 			if len(expr.Args) > 0 {
 				return inferExprKind(wf, expr.Args[0])
 			}
 			return "str"
 		default:
-			if dot := strings.IndexByte(expr.Name, '.'); dot > 0 {
+			if dot := strings.LastIndexByte(expr.Name, '.'); dot > 0 {
 				if _, ok := wf.VariantByQual[expr.Name]; ok {
-					return "enum:" + expr.Name[:dot]
+					ename := expr.Name[:dot]
+					if len(expr.Args) > 0 {
+						return "enum:" + ename + ":" + inferExprKind(wf, expr.Args[0])
+					}
+					return "enum:" + ename
 				}
 			}
 			if fn, ok := wf.FnByName[expr.Name]; ok {
@@ -964,33 +1063,33 @@ func inferExprKind(wf *wasmFunc, expr ir.IRExpr) string {
 		}
 	case "try":
 		if len(expr.Args) > 0 {
-			tk := inferExprKind(wf, expr.Args[0])
-			if tk == "enum:Option" || tk == "enum:Result" {
-				// Inner scalar default is i64 unless typed otherwise via match/annotation.
-				return "i64"
+			if inner := enumInnerKind(inferExprKind(wf, expr.Args[0])); inner != "" {
+				return inner
 			}
 		}
 		return "i64"
 	case "if":
+		thenK := "i64"
 		if len(expr.Then) > 0 {
 			last := expr.Then[len(expr.Then)-1]
 			if last.Expr != nil {
-				return inferExprKind(wf, *last.Expr)
+				thenK = inferExprKind(wf, *last.Expr)
 			}
 		}
-		return "i64"
+		elseK := "i64"
+		if len(expr.Else) > 0 {
+			last := expr.Else[len(expr.Else)-1]
+			if last.Expr != nil {
+				elseK = inferExprKind(wf, *last.Expr)
+			}
+		}
+		if (thenK == "i64" || (strings.HasPrefix(thenK, "enum:") && enumInnerKind(thenK) == "")) &&
+			elseK != "i64" && (!strings.HasPrefix(thenK, "enum:") || enumInnerKind(elseK) != "") {
+			return elseK
+		}
+		return thenK
 	case "match":
-		for _, arm := range expr.Arms {
-			if len(arm.Stmts) > 0 {
-				last := arm.Stmts[len(arm.Stmts)-1]
-				if last.Expr != nil {
-					return inferExprKind(wf, *last.Expr)
-				}
-			} else if arm.Body.Kind != "" {
-				return inferExprKind(wf, arm.Body)
-			}
-		}
-		return "i64"
+		return inferMatchKind(wf, expr)
 	default:
 		return "i64"
 	}
@@ -1077,7 +1176,7 @@ func emitStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt, keepValue bool) er
 			return err
 		}
 		if inferExprKind(wf, st.Args[2]) == "f64" {
-			code.WriteByte(0xBC) // i64.reinterpret_f64
+			code.WriteByte(0xBD) // i64.reinterpret_f64
 		}
 		code.WriteByte(0x21)
 		writeULEB128(code, uint64(valSlot))
@@ -1166,7 +1265,7 @@ func emitStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt, keepValue bool) er
 			return err
 		}
 		if inferExprKind(wf, st.Args[1]) == "f64" {
-			code.WriteByte(0xBC) // i64.reinterpret_f64
+			code.WriteByte(0xBD) // i64.reinterpret_f64
 		}
 		code.WriteByte(0x37) // i64.store
 		code.WriteByte(0x03)
@@ -1258,7 +1357,9 @@ func emitForStmt(code *bytes.Buffer, wf *wasmFunc, st ir.IRStmt) error {
 		writeULEB128(code, uint64(curSlot))
 
 		elemKind := "i64"
-		if st.Expr.Kind == "list" && len(st.Expr.Args) > 0 {
+		if ek := listElemKind(inferExprKind(wf, *st.Expr)); ek != "" {
+			elemKind = ek
+		} else if st.Expr.Kind == "list" && len(st.Expr.Args) > 0 {
 			elemKind = inferExprKind(wf, st.Expr.Args[0])
 		}
 		varSlot := wf.ensureLocal(st.Name, elemKind)
@@ -1556,7 +1657,7 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 			return err
 		}
 		switch expr.Name {
-		case "!":
+		case "!", "not":
 			code.WriteByte(0x50) // i64.eqz
 			code.WriteByte(0xAC) // i64.extend_i32_s
 		case "-":
@@ -1652,9 +1753,31 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 				code.WriteByte(0x50) // i64.eqz
 				code.WriteByte(0xAC) // i64.extend_i32_s
 				return nil
+			case "<", "<=", ">", ">=":
+				code.WriteByte(0x10)
+				writeULEB128(code, uint64(wf.StrCmpIdx))
+				code.WriteByte(0x42)
+				writeSLEB128(code, 0)
+				switch expr.Name {
+				case "<":
+					code.WriteByte(0x53) // i64.lt_s
+				case ">":
+					code.WriteByte(0x55) // i64.gt_s
+				case "<=":
+					code.WriteByte(0x57) // i64.le_s
+				case ">=":
+					code.WriteByte(0x59) // i64.ge_s
+				}
+				code.WriteByte(0xAC)
+				return nil
 			default:
 				return fmt.Errorf("unsupported wasm string binary operator %q", expr.Name)
 			}
+		}
+
+		// Enum structural equality
+		if strings.HasPrefix(lk, "enum:") && strings.HasPrefix(rk, "enum:") && (expr.Name == "==" || expr.Name == "!=") {
+			return emitEnumBinaryEq(code, wf, expr.Name, lk, expr.Args[0], expr.Args[1])
 		}
 
 		// Floating point arithmetic and comparisons
@@ -1765,7 +1888,7 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 				return err
 			}
 			if inferExprKind(wf, a) == "f64" {
-				code.WriteByte(0xBC)
+				code.WriteByte(0xBD)
 			}
 			code.WriteByte(0x37) // i64.store
 			code.WriteByte(0x03)
@@ -1839,7 +1962,7 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 				return err
 			}
 			if inferExprKind(wf, fv) == "f64" {
-				code.WriteByte(0xBC)
+				code.WriteByte(0xBD)
 			}
 			code.WriteByte(0x37)
 			code.WriteByte(0x03)
@@ -1962,11 +2085,14 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 		code.WriteByte(0x29)
 		code.WriteByte(0x03)
 		code.WriteByte(0x00)
+		if inferExprKind(wf, expr) == "f64" {
+			code.WriteByte(0xBF)
+		}
 		return nil
 
 	case "call":
 		switch expr.Name {
-		case "len":
+		case "len", "str_len":
 			if len(expr.Args) != 1 {
 				return fmt.Errorf("wasm len expects 1 argument")
 			}
@@ -1995,7 +2121,7 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 				return err
 			}
 			if inferExprKind(wf, expr.Args[1]) == "f64" {
-				code.WriteByte(0xBC)
+				code.WriteByte(0xBD)
 			}
 			code.WriteByte(0x10)
 			writeULEB128(code, uint64(wf.ListPushIdx))
@@ -2132,7 +2258,7 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 			code.WriteByte(0x20)
 			writeULEB128(code, uint64(hdrSlot))
 			return nil
-		case "str":
+		case "str", "to_str":
 			if len(expr.Args) != 1 {
 				return fmt.Errorf("wasm str expects 1 argument")
 			}
@@ -2141,7 +2267,7 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 				return err
 			}
 			switch ak {
-			case "str":
+			case "str", "to_str":
 				return nil
 			case "bool":
 				tInfo := wf.StringInterns["true"]
@@ -2181,7 +2307,7 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 				code.WriteByte(0xB0) // i64.trunc_f64_s
 			}
 			return nil
-		case "contains":
+		case "contains", "contains_str":
 			if len(expr.Args) < 2 {
 				return fmt.Errorf("wasm contains expects 2 arguments")
 			}
@@ -2239,10 +2365,31 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 				}
 			}
 			code.WriteByte(0x10)
-			if ak0 == "list" {
+			if ak0 == "list" || strings.HasPrefix(ak0, "list:") {
 				writeULEB128(code, uint64(wf.ListSliceIdx))
 			} else {
 				writeULEB128(code, uint64(wf.StrSliceIdx))
+			}
+			return nil
+		case "concat":
+			if len(expr.Args) < 2 {
+				if len(expr.Args) == 1 {
+					return emitExpr(code, wf, expr.Args[0])
+				}
+				return fmt.Errorf("wasm concat expects 2 arguments")
+			}
+			ak0 := inferExprKind(wf, expr.Args[0])
+			if err := emitExpr(code, wf, expr.Args[0]); err != nil {
+				return err
+			}
+			if err := emitExpr(code, wf, expr.Args[1]); err != nil {
+				return err
+			}
+			code.WriteByte(0x10)
+			if ak0 == "str" || inferExprKind(wf, expr.Args[1]) == "str" {
+				writeULEB128(code, uint64(wf.StrConcatIdx))
+			} else {
+				writeULEB128(code, uint64(wf.ListConcatIdx))
 			}
 			return nil
 		case "sum":
@@ -2312,7 +2459,7 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 					return err
 				}
 				if inferExprKind(wf, a) == "f64" {
-					code.WriteByte(0xBC)
+					code.WriteByte(0xBD)
 				}
 				code.WriteByte(0x37)
 				code.WriteByte(0x03)
@@ -2340,6 +2487,11 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 		if len(expr.Args) == 0 {
 			return errors.New("wasm try requires target expression")
 		}
+		okKind := inferExprKind(wf, expr)
+		resType := byte(wasmTypeI64)
+		if okKind == "f64" {
+			resType = wasmTypeF64
+		}
 		ptrSlot := wf.allocTemp(wasmTypeI64)
 		if err := emitExpr(code, wf, expr.Args[0]); err != nil {
 			return err
@@ -2352,7 +2504,7 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 		code.WriteByte(0x00)
 		code.WriteByte(0x50) // i64.eqz -> 1 if tagID == 0 (Ok/Some)
 		code.WriteByte(0x04)
-		code.WriteByte(wasmTypeI64)
+		code.WriteByte(resType)
 		code.WriteByte(0x20)
 		writeULEB128(code, uint64(ptrSlot))
 		code.WriteByte(0x42)
@@ -2362,12 +2514,19 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 		code.WriteByte(0x29) // payload = i64.load(ptr + 8)
 		code.WriteByte(0x03)
 		code.WriteByte(0x00)
+		if okKind == "f64" {
+			code.WriteByte(0xBF) // f64.reinterpret_i64
+		}
 		code.WriteByte(0x05) // else short-circuit return
 		code.WriteByte(0x20)
 		writeULEB128(code, uint64(ptrSlot))
 		code.WriteByte(0x0F) // return
-		code.WriteByte(0x42) // unreachable fallback value for validator
-		writeSLEB128(code, 0)
+		if resType == wasmTypeF64 {
+			emitF64Const(code, 0)
+		} else {
+			code.WriteByte(0x42) // unreachable fallback value for validator
+			writeSLEB128(code, 0)
+		}
 		code.WriteByte(0x0B)
 		return nil
 
@@ -2424,6 +2583,157 @@ func emitF64Const(out *bytes.Buffer, v float64) {
 	var buf [8]byte
 	binary.LittleEndian.PutUint64(buf[:], math.Float64bits(v))
 	out.Write(buf[:])
+}
+
+func emitEnumBinaryEq(code *bytes.Buffer, wf *wasmFunc, op, lk string, left, right ir.IRExpr) error {
+	pA := wf.allocTemp(wasmTypeI64)
+	pB := wf.allocTemp(wasmTypeI64)
+	tagSlot := wf.allocTemp(wasmTypeI64)
+	resSlot := wf.allocTemp(wasmTypeI64)
+
+	if err := emitExpr(code, wf, left); err != nil {
+		return err
+	}
+	code.WriteByte(0x21)
+	writeULEB128(code, uint64(pA))
+	if err := emitExpr(code, wf, right); err != nil {
+		return err
+	}
+	code.WriteByte(0x21)
+	writeULEB128(code, uint64(pB))
+
+	// res = 0
+	code.WriteByte(0x42)
+	writeSLEB128(code, 0)
+	code.WriteByte(0x21)
+	writeULEB128(code, uint64(resSlot))
+
+	wf.BlockDepth++
+	code.WriteByte(0x02) // block $done
+	code.WriteByte(0x40)
+	doneDepth := wf.BlockDepth
+
+	// Fast pointer equality
+	code.WriteByte(0x20)
+	writeULEB128(code, uint64(pA))
+	code.WriteByte(0x20)
+	writeULEB128(code, uint64(pB))
+	code.WriteByte(0x51) // i64.eq
+	wf.BlockDepth++
+	code.WriteByte(0x04)
+	code.WriteByte(0x40)
+	code.WriteByte(0x42)
+	writeSLEB128(code, 1)
+	code.WriteByte(0x21)
+	writeULEB128(code, uint64(resSlot))
+	code.WriteByte(0x0C) // br $done
+	writeULEB128(code, uint64(wf.BlockDepth-doneDepth))
+	code.WriteByte(0x0B)
+	wf.BlockDepth--
+
+	// Load tags; if tagA != tagB -> done with res=0
+	code.WriteByte(0x20)
+	writeULEB128(code, uint64(pA))
+	code.WriteByte(0xA7)
+	code.WriteByte(0x29)
+	code.WriteByte(0x03)
+	code.WriteByte(0x00)
+	code.WriteByte(0x22)
+	writeULEB128(code, uint64(tagSlot))
+
+	code.WriteByte(0x20)
+	writeULEB128(code, uint64(pB))
+	code.WriteByte(0xA7)
+	code.WriteByte(0x29)
+	code.WriteByte(0x03)
+	code.WriteByte(0x00)
+	code.WriteByte(0x52) // i64.ne
+	code.WriteByte(0x0D) // br_if $done (res=0)
+	writeULEB128(code, uint64(wf.BlockDepth-doneDepth))
+
+	ename := enumNameOfKind(lk)
+	ed, hasEnum := wf.EnumByName[ename]
+	if !hasEnum {
+		code.WriteByte(0x42)
+		writeSLEB128(code, 1)
+		code.WriteByte(0x21)
+		writeULEB128(code, uint64(resSlot))
+		code.WriteByte(0x0C)
+		writeULEB128(code, uint64(wf.BlockDepth-doneDepth))
+	} else {
+		for ti, v := range ed.Variants {
+			code.WriteByte(0x20)
+			writeULEB128(code, uint64(tagSlot))
+			code.WriteByte(0x42)
+			writeSLEB128(code, int64(ti))
+			code.WriteByte(0x51) // tag == ti
+			wf.BlockDepth++
+			code.WriteByte(0x04)
+			code.WriteByte(0x40)
+			for fi, ft := range v.Fields {
+				fldKind := semanticKindOf(ft, wf.TypeByName, wf.EnumByName)
+				if fldKind == "i64" && fi == 0 && ft != "Int" && ft != "Duration" && ft != "Cost" {
+					if inner := enumInnerKind(lk); inner != "" {
+						fldKind = inner
+					}
+				}
+				// Load field fi from pA
+				code.WriteByte(0x20)
+				writeULEB128(code, uint64(pA))
+				code.WriteByte(0x42)
+				writeSLEB128(code, int64((1+fi)*8))
+				code.WriteByte(0x7C)
+				code.WriteByte(0xA7)
+				code.WriteByte(0x29)
+				code.WriteByte(0x03)
+				code.WriteByte(0x00)
+				if fldKind == "f64" {
+					code.WriteByte(0xBF)
+				}
+				// Load field fi from pB
+				code.WriteByte(0x20)
+				writeULEB128(code, uint64(pB))
+				code.WriteByte(0x42)
+				writeSLEB128(code, int64((1+fi)*8))
+				code.WriteByte(0x7C)
+				code.WriteByte(0xA7)
+				code.WriteByte(0x29)
+				code.WriteByte(0x03)
+				code.WriteByte(0x00)
+				if fldKind == "f64" {
+					code.WriteByte(0xBF)
+					code.WriteByte(0x62) // f64.ne
+				} else if fldKind == "str" {
+					code.WriteByte(0x10)
+					writeULEB128(code, uint64(wf.StrEqIdx))
+					code.WriteByte(0x50) // i64.eqz
+				} else {
+					code.WriteByte(0x52) // i64.ne
+				}
+				code.WriteByte(0x0D) // br_if $done (mismatch -> res=0)
+				writeULEB128(code, uint64(wf.BlockDepth-doneDepth))
+			}
+			code.WriteByte(0x42)
+			writeSLEB128(code, 1)
+			code.WriteByte(0x21)
+			writeULEB128(code, uint64(resSlot))
+			code.WriteByte(0x0C) // br $done
+			writeULEB128(code, uint64(wf.BlockDepth-doneDepth))
+			code.WriteByte(0x0B)
+			wf.BlockDepth--
+		}
+	}
+
+	code.WriteByte(0x0B) // end $done
+	wf.BlockDepth--
+
+	code.WriteByte(0x20)
+	writeULEB128(code, uint64(resSlot))
+	if op == "!=" {
+		code.WriteByte(0x50) // i64.eqz
+		code.WriteByte(0xAC) // i64.extend_i32_s
+	}
+	return nil
 }
 
 // emitStrConcatHelper emits __str_concat(a: i64, b: i64) -> i64

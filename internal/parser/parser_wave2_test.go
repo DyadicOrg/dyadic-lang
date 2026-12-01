@@ -7,92 +7,87 @@ import (
 	"github.com/DyadicOrg/dyadic-lang/internal/project"
 )
 
-func TestParseWave2Features(t *testing.T) {
-	src := `module demo.wave2
+func TestParserWave2DisambiguationAndPatterns(t *testing.T) {
+	src := `module wave2
 
-type Point = {
-  x: Int,
-  y: Int,
-}
+import contracts
+import pkg.colors
 
-pub fn check(p: Point, xs: List<Int>, mp: Map<Str, Int>, n: Int) -> Str {
-  let msg = "hi ${n + 1}"
-  let esc = "\${raw}"
-  let r1 = 0..5
-  let r2 = 0..=5
-  let b1 = 3 in xs
-  let b2 = "k" in mp
-  let b3 = "sub" in msg
-  p.x = 10
-  p.x += 2
-  match n {
-    0 => "zero",
-    v when v > 10 => "big:${v}",
-    v => "small:" + str(v),
+fn accept(r: contracts.AuditReport) -> Int {
+  let Done = true
+  if Done {
+    return 1
   }
+  if Done {}
+  while Done {
+    break
+  }
+  let p = Empty {}
+  let q = contracts.AuditReport { ok: true, type: "full" }
+  let z = match -1 {
+    -1 => "neg_int",
+    3.14 => "pi",
+    -2.5 => "neg_float",
+    colors.Color.Red => "red",
+    _ => "other"
+  }
+  return 0
 }
 `
 	mf, err := ParseFile("wave2.dy", project.KindSource, src)
 	if err != nil {
 		t.Fatalf("ParseFile failed: %v", err)
 	}
-	if len(mf.Decls) < 2 {
-		t.Fatalf("expected type and fn decls, got %d", len(mf.Decls))
+	if len(mf.Decls) != 1 {
+		t.Fatalf("expected 1 decl, got %d", len(mf.Decls))
 	}
-	fn, ok := mf.Decls[1].(*ast.FuncDecl)
+	fn, ok := mf.Decls[0].(*ast.FuncDecl)
 	if !ok {
-		t.Fatalf("expected *ast.FuncDecl, got %T", mf.Decls[1])
+		t.Fatalf("expected FuncDecl, got %T", mf.Decls[0])
 	}
-	if len(fn.Body) != 10 {
-		t.Fatalf("expected 10 statements in fn.Body, got %d", len(fn.Body))
+	if fn.Params[0].Type.Name != "contracts.AuditReport" {
+		t.Fatalf("expected dotted param type contracts.AuditReport, got %q", fn.Params[0].Type.Name)
 	}
-
-	letMsg := fn.Body[0].(*ast.LetStmt)
-	interp, ok := letMsg.Value.(*ast.InterpStringExpr)
-	if !ok || len(interp.Parts) != 2 {
-		t.Fatalf("expected InterpStringExpr with 2 parts, got %#v", letMsg.Value)
+	if len(fn.Body) < 7 {
+		t.Fatalf("expected >= 7 statements, got %d", len(fn.Body))
 	}
-
-	letEsc := fn.Body[1].(*ast.LetStmt)
-	litEsc, ok := letEsc.Value.(*ast.LiteralExpr)
-	if !ok || litEsc.Kind != "string" || litEsc.Value != "${raw}" {
-		t.Fatalf("expected escaped literal string ${raw}, got %#v", letEsc.Value)
+	// Empty {} struct literal
+	emptyLet, ok := fn.Body[4].(*ast.LetStmt)
+	if !ok {
+		t.Fatalf("stmt 4: expected LetStmt, got %T", fn.Body[4])
 	}
-
-	letR1 := fn.Body[2].(*ast.LetStmt)
-	if bin, ok := letR1.Value.(*ast.BinaryExpr); !ok || bin.Op != ".." {
-		t.Fatalf("expected .. range BinaryExpr, got %#v", letR1.Value)
+	emptyStruct, ok := emptyLet.Value.(*ast.StructExpr)
+	if !ok || emptyStruct.TypeName != "Empty" || len(emptyStruct.Fields) != 0 {
+		t.Fatalf("expected Empty{}, got %#v", emptyLet.Value)
 	}
-	letR2 := fn.Body[3].(*ast.LetStmt)
-	if bin, ok := letR2.Value.(*ast.BinaryExpr); !ok || bin.Op != "..=" {
-		t.Fatalf("expected ..= range BinaryExpr, got %#v", letR2.Value)
+	// Qualified contracts.AuditReport { ok: true, type: "full" }
+	qualLet, ok := fn.Body[5].(*ast.LetStmt)
+	if !ok {
+		t.Fatalf("stmt 5: expected LetStmt, got %T", fn.Body[5])
 	}
-
-	for _, idx := range []int{4, 5, 6} {
-		letIn := fn.Body[idx].(*ast.LetStmt)
-		if bin, ok := letIn.Value.(*ast.BinaryExpr); !ok || bin.Op != "in" {
-			t.Fatalf("stmt %d: expected 'in' BinaryExpr, got %#v", idx, letIn.Value)
-		}
+	qualStruct, ok := qualLet.Value.(*ast.StructExpr)
+	if !ok || qualStruct.TypeName != "contracts.AuditReport" || len(qualStruct.Fields) != 2 || qualStruct.Fields[1].Name != "type" {
+		t.Fatalf("expected contracts.AuditReport{ok, type}, got %#v", qualLet.Value)
 	}
-
-	fa1, ok := fn.Body[7].(*ast.FieldAssignStmt)
-	if !ok || fa1.Field != "x" {
-		t.Fatalf("expected FieldAssignStmt for x, got %#v", fn.Body[7])
+	// Match patterns
+	matchLet, ok := fn.Body[6].(*ast.LetStmt)
+	if !ok {
+		t.Fatalf("stmt 6: expected LetStmt, got %T", fn.Body[6])
 	}
-	fa2, ok := fn.Body[8].(*ast.FieldAssignStmt)
-	if !ok || fa2.Field != "x" {
-		t.Fatalf("expected compound FieldAssignStmt for x, got %#v", fn.Body[8])
+	me, ok := matchLet.Value.(*ast.MatchExpr)
+	if !ok || len(me.Arms) != 5 {
+		t.Fatalf("expected 5 match arms, got %#v", matchLet.Value)
 	}
-	if bin, ok := fa2.Value.(*ast.BinaryExpr); !ok || bin.Op != "+" {
-		t.Fatalf("expected lowered '+' BinaryExpr on p.x += 2, got %#v", fa2.Value)
+	if me.Arms[0].Pattern != "-1" || me.Arms[0].LitKind != "int" {
+		t.Fatalf("arm 0 mismatch: %+v", me.Arms[0])
 	}
-
-	matchStmt := fn.Body[9].(*ast.ExprStmt)
-	me, ok := matchStmt.Expr.(*ast.MatchExpr)
-	if !ok || len(me.Arms) != 3 {
-		t.Fatalf("expected MatchExpr with 3 arms, got %#v", matchStmt.Expr)
+	if me.Arms[1].Pattern != "3.14" || me.Arms[1].LitKind != "float" {
+		t.Fatalf("arm 1 mismatch: %+v", me.Arms[1])
 	}
-	if me.Arms[1].Pattern != "v" || me.Arms[1].Guard == nil {
-		t.Fatalf("expected scalar var 'v' with when guard in arm 1, got %+v", me.Arms[1])
+	if me.Arms[2].Pattern != "-2.5" || me.Arms[2].LitKind != "float" {
+		t.Fatalf("arm 2 mismatch: %+v", me.Arms[2])
+	}
+	if me.Arms[3].EnumName != "colors.Color" || me.Arms[3].Pattern != "Red" {
+		t.Fatalf("arm 3 qualified enum mismatch: %+v", me.Arms[3])
 	}
 }

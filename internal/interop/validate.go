@@ -77,7 +77,11 @@ func renderDMStmts(out *strings.Builder, stmts []ir.IRStmt, indent string) {
 				out.WriteString(fmt.Sprintf("%sreturn\n", indent))
 			}
 		case "for":
-			out.WriteString(fmt.Sprintf("%sfor %s in %s {\n", indent, st.Name, renderDMExpr(st.Expr)))
+			if st.IndexName != "" {
+				out.WriteString(fmt.Sprintf("%sfor %s, %s in %s {\n", indent, st.IndexName, st.Name, renderDMExpr(st.Expr)))
+			} else {
+				out.WriteString(fmt.Sprintf("%sfor %s in %s {\n", indent, st.Name, renderDMExpr(st.Expr)))
+			}
 			renderDMStmts(out, st.Body, indent+"  ")
 			out.WriteString(fmt.Sprintf("%s}\n", indent))
 		case "expr":
@@ -92,7 +96,7 @@ func renderDMExpr(e *ir.IRExpr) string {
 	}
 	switch e.Kind {
 	case "lit":
-		if e.LitKind == "str" {
+		if e.LitKind == "str" || e.LitKind == "string" {
 			return fmt.Sprintf("%q", fmt.Sprint(e.Value))
 		}
 		return fmt.Sprintf("%v", e.Value)
@@ -146,7 +150,11 @@ func renderDMExpr(e *ir.IRExpr) string {
 		for i := range e.Args {
 			parts[i] = renderDMExpr(&e.Args[i])
 		}
-		return e.Name + "(" + strings.Join(parts, ", ") + ")"
+		callee := e.Name
+		if callee == "" && e.Cond != nil {
+			callee = "(" + renderDMExpr(e.Cond) + ")"
+		}
+		return callee + "(" + strings.Join(parts, ", ") + ")"
 	case "try":
 		if len(e.Args) == 0 {
 			return "?"
@@ -170,7 +178,9 @@ func renderDMExpr(e *ir.IRExpr) string {
 		return "if " + renderDMExpr(e.Cond) + " {\n" + tb.String() + "  }"
 	case "match":
 		var target string
-		if len(e.Args) > 0 {
+		if e.Cond != nil {
+			target = renderDMExpr(e.Cond)
+		} else if len(e.Args) > 0 {
 			target = renderDMExpr(&e.Args[0])
 		}
 		var sb strings.Builder

@@ -147,7 +147,7 @@ func RunTests(ctx context.Context, mod *ir.IRModule, opts Options) (*TestReport,
 }
 
 func evalExpr(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[string]ir.IRFunction, enums map[string]ir.IREnum, expr ir.IRExpr, env map[string]any, futures map[string]any, depth int) (any, error) {
-	if depth > 256 {
+	if depth > 2048 {
 		return nil, errors.New("expression recursion limit exceeded")
 	}
 	switch expr.Kind {
@@ -208,7 +208,7 @@ func evalExpr(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[st
 			Env:    cloneMap(env),
 		}, nil
 	case "enum_unit":
-		if dot := strings.IndexByte(expr.Name, '.'); dot > 0 {
+		if dot := strings.LastIndexByte(expr.Name, '.'); dot > 0 {
 			return EnumValue{Enum: expr.Name[:dot], Variant: expr.Name[dot+1:]}, nil
 		}
 		return expr.Name, nil
@@ -322,6 +322,17 @@ func evalExpr(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[st
 				return nil, err
 			}
 			args[i] = v
+		}
+		if expr.Name == "" && expr.Cond != nil {
+			calleeVal, err := evalExpr(ctx, sess, g, funcs, enums, *expr.Cond, env, futures, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			cl, ok := calleeVal.(*Closure)
+			if !ok {
+				return nil, fmt.Errorf("cannot call non-function value %T", calleeVal)
+			}
+			return callClosure(ctx, sess, g, funcs, enums, cl, args, depth+1)
 		}
 		if clVal, ok := env[expr.Name]; ok {
 			if cl, isCl := clVal.(*Closure); isCl {
@@ -634,7 +645,12 @@ func execStmts(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[s
 				local[st.Name] = item
 				val, sig, err := execStmts(ctx, sess, g, funcs, enums, st.Body, local, futures, depth+1)
 				if err != nil {
-					return nil, sigNone, err
+					var ce controlErr
+					if errors.As(err, &ce) {
+						val, sig, err = ce.val, ce.sig, nil
+					} else {
+						return nil, sigNone, err
+					}
 				}
 				last = val
 				if sig == sigReturn {
@@ -665,7 +681,12 @@ func execStmts(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[s
 				}
 				val, sig, err := execStmts(ctx, sess, g, funcs, enums, st.Body, local, futures, depth+1)
 				if err != nil {
-					return nil, sigNone, err
+					var ce controlErr
+					if errors.As(err, &ce) {
+						val, sig, err = ce.val, ce.sig, nil
+					} else {
+						return nil, sigNone, err
+					}
 				}
 				last = val
 				if sig == sigReturn {
@@ -692,6 +713,28 @@ func execStmts(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[s
 				return v, sigReturn, nil
 			}
 			return nil, sigReturn, nil
+		case "require_approval":
+			if sess != nil {
+				if err := sess.checkApproval(st.Target, st.Reason); err != nil {
+					_, _, _ = sess.recorder.Record(blackbox.EventInput{
+						Type:   "approval.denied",
+						Status: "denied",
+						Name:   st.Target,
+						Attrs:  map[string]any{"reason": st.Reason},
+					})
+					return nil, sigNone, err
+				}
+				sess.mu.Lock()
+				sess.approved[st.Target] = true
+				sess.mu.Unlock()
+				_, _, _ = sess.recorder.Record(blackbox.EventInput{
+					Type:   "approval.granted",
+					Status: "ok",
+					Name:   st.Target,
+					Attrs:  map[string]any{"reason": st.Reason},
+				})
+			}
+			last = true
 		case "expr":
 			if st.Expr != nil {
 				v, err := evalExpr(ctx, sess, g, funcs, enums, *st.Expr, local, futures, depth+1)
@@ -710,7 +753,7 @@ func execStmts(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[s
 }
 
 func callClosure(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[string]ir.IRFunction, enums map[string]ir.IREnum, cl *Closure, args []any, depth int) (any, error) {
-	if depth > 256 {
+	if depth > 2048 {
 		return nil, errors.New("closure recursion limit exceeded")
 	}
 	local := cloneMap(cl.Env)
@@ -732,7 +775,7 @@ func callClosure(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map
 }
 
 func evalPureFunction(funcs map[string]ir.IRFunction, enums map[string]ir.IREnum, fn ir.IRFunction, args []any, depth int) (any, error) {
-	if depth > 256 {
+	if depth > 2048 {
 		return nil, errors.New("pure function call depth exceeded")
 	}
 	local := make(map[string]any, len(fn.Params))
@@ -757,15 +800,15 @@ func callPureOrBuiltin(funcs map[string]ir.IRFunction, enums map[string]ir.IREnu
 }
 
 func callPureOrBuiltinWithCtx(ctx context.Context, sess *runSession, g *ir.IRGraph, funcs map[string]ir.IRFunction, enums map[string]ir.IREnum, name string, args []any, depth int) (any, error) {
-	if dot := strings.IndexByte(name, '.'); dot > 0 && enums != nil {
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 && (enums != nil || name[:dot] == "Option" || name[:dot] == "Result") {
 		enumName, variant := name[:dot], name[dot+1:]
-		if _, ok := enums[enumName]; ok {
+		if _, ok := enums[enumName]; ok || enumName == "Option" || enumName == "Result" {
 			return EnumValue{Enum: enumName, Variant: variant, Args: append([]any(nil), args...)}, nil
 		}
 	}
 
 	switch name {
-	case "len":
+	case "len", "str_len":
 		if len(args) == 0 || args[0] == nil {
 			return int64(0), nil
 		}
@@ -780,7 +823,7 @@ func callPureOrBuiltinWithCtx(ctx context.Context, sess *runSession, g *ir.IRGra
 			return int64(len(v)), nil
 		}
 		return int64(0), nil
-	case "str":
+	case "str", "to_str":
 		if len(args) == 0 {
 			return "", nil
 		}
@@ -844,7 +887,7 @@ func callPureOrBuiltinWithCtx(ctx context.Context, sess *runSession, g *ir.IRGra
 			return false, nil
 		}
 		return strings.HasSuffix(asString(args[0]), asString(args[1])), nil
-	case "contains":
+	case "contains", "contains_str":
 		if len(args) < 2 {
 			return false, nil
 		}
@@ -1029,7 +1072,7 @@ func callPureOrBuiltinWithCtx(ctx context.Context, sess *runSession, g *ir.IRGra
 	case "sha256":
 		sum := sha256.Sum256([]byte(asString(firstOrNil(args))))
 		return hex.EncodeToString(sum[:]), nil
-	case "json_encode":
+	case "json_encode", "json_encode_value":
 		if len(args) == 0 {
 			return "null", nil
 		}

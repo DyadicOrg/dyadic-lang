@@ -112,6 +112,9 @@ func optimizeGraph(g IRGraph) (IRGraph, error) {
 		if n.When != nil {
 			markExprFutures(*n.When, mark)
 		}
+		if len(n.Body) > 0 {
+			markStmtsFutures(n.Body, mark)
+		}
 	}
 	mark(g.ResultNode)
 	for _, n := range nodes {
@@ -207,11 +210,31 @@ func markExprFutures(e IRExpr, mark func(string)) {
 	if e.Cond != nil {
 		markExprFutures(*e.Cond, mark)
 	}
+	markStmtsFutures(e.Then, mark)
+	markStmtsFutures(e.Else, mark)
 	for _, arm := range e.Arms {
 		if arm.Guard != nil {
 			markExprFutures(*arm.Guard, mark)
 		}
 		markExprFutures(arm.Body, mark)
+		markStmtsFutures(arm.Stmts, mark)
+	}
+}
+
+func markStmtsFutures(stmts []IRStmt, mark func(string)) {
+	for _, st := range stmts {
+		for _, a := range st.Args {
+			markExprFutures(a, mark)
+		}
+		if st.Expr != nil {
+			markExprFutures(*st.Expr, mark)
+		}
+		if st.Mod != nil && st.Mod.When != nil {
+			markExprFutures(*st.Mod.When, mark)
+		}
+		if len(st.Body) > 0 {
+			markStmtsFutures(st.Body, mark)
+		}
 	}
 }
 
@@ -318,6 +341,10 @@ func optimizeExpr(e IRExpr) IRExpr {
 		return out
 	case "call":
 		out := e
+		if e.Cond != nil {
+			c := optimizeExpr(*e.Cond)
+			out.Cond = &c
+		}
 		out.Args = optimizeExprSlice(e.Args)
 		return out
 	case "unary":
@@ -361,10 +388,10 @@ func optimizeExpr(e IRExpr) IRExpr {
 		// Algebraic identities (only when remaining side is pure / side-effect free).
 		switch e.Name {
 		case "+":
-			if isIntLitZero(r) && isPureSideEffectFree(l) {
+			if (isIntLitZero(r) || isFloatLitZero(r)) && isPureSideEffectFree(l) {
 				return l
 			}
-			if isIntLitZero(l) && isPureSideEffectFree(r) {
+			if (isIntLitZero(l) || isFloatLitZero(l)) && isPureSideEffectFree(r) {
 				return r
 			}
 			if isStrLitEmpty(r) && isPureSideEffectFree(l) {
@@ -374,18 +401,22 @@ func optimizeExpr(e IRExpr) IRExpr {
 				return r
 			}
 		case "-":
-			if isIntLitZero(r) {
+			if isIntLitZero(r) || isFloatLitZero(r) {
 				return l
 			}
 		case "*":
-			if isIntLitOne(r) {
+			if isIntLitOne(r) || isFloatLitOne(r) {
 				return l
 			}
-			if isIntLitOne(l) {
+			if isIntLitOne(l) || isFloatLitOne(l) {
 				return r
 			}
 			if (isIntLitZero(l) && isPureSideEffectFree(r)) || (isIntLitZero(r) && isPureSideEffectFree(l)) {
 				return IRExpr{Kind: "lit", LitKind: "int", Value: int64(0)}
+			}
+		case "/":
+			if isIntLitOne(r) || isFloatLitOne(r) {
+				return l
 			}
 		case "&&":
 			if l.Kind == "lit" && l.LitKind == "bool" {
@@ -521,6 +552,22 @@ func isIntLitZero(e IRExpr) bool {
 func isIntLitOne(e IRExpr) bool {
 	if e.Kind == "lit" && e.LitKind == "int" {
 		v, ok := e.Value.(int64)
+		return ok && v == 1
+	}
+	return false
+}
+
+func isFloatLitZero(e IRExpr) bool {
+	if e.Kind == "lit" && e.LitKind == "float" {
+		v, ok := e.Value.(float64)
+		return ok && v == 0
+	}
+	return false
+}
+
+func isFloatLitOne(e IRExpr) bool {
+	if e.Kind == "lit" && e.LitKind == "float" {
+		v, ok := e.Value.(float64)
 		return ok && v == 1
 	}
 	return false

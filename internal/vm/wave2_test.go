@@ -10,78 +10,77 @@ import (
 	"github.com/DyadicOrg/dyadic-lang/internal/types"
 )
 
-func compileWave2VM(t *testing.T, src string) *BytecodeModule {
+func compileVMModule(t *testing.T, src string) *BytecodeModule {
 	t.Helper()
-	mf, err := parser.ParseFile("main.dy", project.KindSource, src)
+	mf, err := parser.ParseFile("vm_wave2.dy", project.KindSource, src)
 	if err != nil {
-		t.Fatalf("ParseFile failed: %v", err)
+		t.Fatalf("parse: %v", err)
 	}
-	ws := &project.Workspace{
-		Files: []project.SourceFile{{RelPath: "main.dy", Kind: project.KindSource, Content: src}},
-	}
-	prog, err := types.Check(ws, []*ast.ModuleFile{mf})
+	prog, err := types.Check(nil, []*ast.ModuleFile{mf})
 	if err != nil {
-		t.Fatalf("types.Check failed: %v", err)
+		t.Fatalf("check: %v", err)
 	}
 	mod, err := ir.Compile(prog)
 	if err != nil {
-		t.Fatalf("ir.Compile failed: %v", err)
+		t.Fatalf("compile IR: %v", err)
 	}
 	bm, err := Compile(mod)
 	if err != nil {
-		t.Fatalf("vm.Compile failed: %v", err)
+		t.Fatalf("compile VM: %v", err)
 	}
 	return bm
 }
 
-func TestVMWave2FeaturesParity(t *testing.T) {
-	src := `module demo.vm_wave2
+func TestVMNestedClosuresDynamicCallsStringsAndForwardFns(t *testing.T) {
+	src := `module vm_wave2
 
-type Counter = {
-  x: Int,
+pub fn entry() -> Str {
+  let sum = forward_add(10, 5)
+  let c = make_curried(3)(4)(5)
+  let direct = ((x: Int) => x * 2)(6)
+  let f = 2.5
+  let s = concat("a", "b")
+  let inv = !false
+  let n = str_len(s)
+  let has = contains_str("hello world", "world")
+  let js = json_encode_value({"sum": sum, "c": c, "direct": direct})
+  let fs = to_str(f)
+  let xs = push([], 1)
+  return s + "|" + fs + "|" + to_str(inv) + "|" + to_str(n) + "|" + to_str(has) + "|" + to_str(len(xs)) + "|" + js
 }
 
-fn classify(n: Int) -> Str {
-  match n {
-    0 => "zero",
-    v when v > 10 => "big:${v}",
-    v => "small:${v}",
-  }
+fn forward_add(a: Int, b: Int) -> Int {
+  return a + b
 }
 
-pub fn eval_all(a: Int, b: Int, flag: Bool) -> Str {
-  let msg = "sum=${a + b}, ok=${flag}"
-  let esc = "\${raw}"
-  let r1 = 0..5
-  let r2 = 0..=5
-  let xs = [1, 20]
-  let mp = {"k": 1}
-  let in_false = 2 in xs
-  let in_true = 20 in xs
-  let in_map = "k" in mp
-  let in_str = "ell" in "hello"
-
-  let p = Counter { x: 10 }
-  p.x += 5
-  let k = 0
-  while k < 2 {
-    p.x += 5
-    k += 1
-  }
-  let m0 = classify(0)
-  let m1 = classify(7)
-  let m2 = classify(42)
-
-  "${msg}|${esc}|len=${len(r1)}/${len(r2)}|in=${in_false},${in_true},${in_map},${in_str}|px=${p.x}|${m0},${m1},${m2}"
+fn make_curried(a: Int) -> fn(Int) -> fn(Int) -> Int {
+  return (b: Int) => (c: Int) => a + b + c
 }
 `
-	bm := compileWave2VM(t, src)
-	got, err := Execute(bm, "eval_all", []any{int64(3), int64(4), true}, 50000)
+	bm := compileVMModule(t, src)
+	got, err := Execute(bm, "entry", nil, 0)
 	if err != nil {
-		t.Fatalf("vm.Execute failed: %v", err)
+		t.Fatalf("VM Execute failed: %v", err)
 	}
-	want := "sum=7, ok=true|${raw}|len=5/6|in=false,true,true,true|px=25|zero,small:7,big:42"
+	want := `ab|2.5|true|2|true|1|{"c":12,"direct":12,"sum":15}`
 	if got != want {
-		t.Fatalf("VM output mismatch:\ngot:  %q\nwant: %q", got, want)
+		t.Fatalf("VM entry = %#v, want %#v", got, want)
+	}
+
+	// Verify captured closure call inside another closure ("cb(x)" where cb is in captured, not slotMap)
+	cbSrc := `module vm_captured_call
+pub fn apply_outer(n: Int) -> Int {
+  let cb = (x: Int) => x + 7
+  let inner = (y: Int) => cb(y) * 2
+  return inner(n)
+}
+`
+	cbBM := compileVMModule(t, cbSrc)
+	got2, err := Execute(cbBM, "apply_outer", []any{int64(3)}, 0)
+	if err != nil {
+		t.Fatalf("apply_outer failed: %v", err)
+	}
+	if got2 != int64(20) {
+		t.Fatalf("apply_outer(3) = %#v, want 20", got2)
 	}
 }

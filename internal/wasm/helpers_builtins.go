@@ -814,3 +814,227 @@ func emitListReverseHelper(allocIdx uint32) []byte {
 	w.localGet(3)
 	return w.finish(5)
 }
+
+// emitStrCmpHelper emits __str_cmp(a: i64, b: i64) -> i64 (-1, 0, 1)
+// Locals: 0=a, 1=b, 2=aptr, 3=alen, 4=bptr, 5=blen, 6=minLen, 7=i, 8=ac, 9=bc
+func emitStrCmpHelper() []byte {
+	var w wasmCodeBuf
+	w.localGet(0)
+	w.localGet(1)
+	w.WriteByte(0x51) // eq
+	w.WriteByte(0x04)
+	w.WriteByte(0x40)
+	w.i64Const(0)
+	w.WriteByte(0x0F)
+	w.WriteByte(0x0B)
+
+	w.unpackStr(0, 2, 3)
+	w.unpackStr(1, 4, 5)
+
+	// minLen = min(alen, blen)
+	w.localGet(3)
+	w.localGet(5)
+	w.WriteByte(0x53) // lt_s
+	w.WriteByte(0x04)
+	w.WriteByte(0x40)
+	w.localGet(3)
+	w.localSet(6)
+	w.WriteByte(0x05)
+	w.localGet(5)
+	w.localSet(6)
+	w.WriteByte(0x0B)
+
+	w.i64Const(0)
+	w.localSet(7)
+
+	w.WriteByte(0x02) // block
+	w.WriteByte(0x40)
+	w.WriteByte(0x03) // loop
+	w.WriteByte(0x40)
+
+	w.localGet(7)
+	w.localGet(6)
+	w.WriteByte(0x59) // ge_s
+	w.WriteByte(0x0D)
+	writeULEB128(&w.Buffer, 1)
+
+	w.localGet(2)
+	w.localGet(7)
+	w.WriteByte(0x7C)
+	w.WriteByte(0xA7)
+	w.loadByteU32()
+	w.WriteByte(0xAD) // i64.extend_i32_u
+	w.localSet(8)
+
+	w.localGet(4)
+	w.localGet(7)
+	w.WriteByte(0x7C)
+	w.WriteByte(0xA7)
+	w.loadByteU32()
+	w.WriteByte(0xAD)
+	w.localSet(9)
+
+	w.localGet(8)
+	w.localGet(9)
+	w.WriteByte(0x53) // ac < bc
+	w.WriteByte(0x04)
+	w.WriteByte(0x40)
+	w.i64Const(-1)
+	w.WriteByte(0x0F)
+	w.WriteByte(0x0B)
+
+	w.localGet(8)
+	w.localGet(9)
+	w.WriteByte(0x55) // ac > bc
+	w.WriteByte(0x04)
+	w.WriteByte(0x40)
+	w.i64Const(1)
+	w.WriteByte(0x0F)
+	w.WriteByte(0x0B)
+
+	w.localGet(7)
+	w.i64Const(1)
+	w.WriteByte(0x7C)
+	w.localSet(7)
+	w.WriteByte(0x0C)
+	writeULEB128(&w.Buffer, 0)
+
+	w.WriteByte(0x0B)
+	w.WriteByte(0x0B)
+
+	w.localGet(3)
+	w.localGet(5)
+	w.WriteByte(0x53) // alen < blen
+	w.WriteByte(0x04)
+	w.WriteByte(0x40)
+	w.i64Const(-1)
+	w.WriteByte(0x0F)
+	w.WriteByte(0x0B)
+
+	w.localGet(3)
+	w.localGet(5)
+	w.WriteByte(0x55) // alen > blen
+	w.WriteByte(0x04)
+	w.WriteByte(0x40)
+	w.i64Const(1)
+	w.WriteByte(0x0F)
+	w.WriteByte(0x0B)
+
+	w.i64Const(0)
+	return w.finish(8)
+}
+
+// emitListConcatHelper emits __list_concat(aHdr: i64, bHdr: i64) -> i64
+// Locals: 0=aHdr, 1=bHdr, 2=aLen, 3=aData, 4=bLen, 5=bData, 6=totLen, 7=newHdr, 8=newData, 9=i
+func emitListConcatHelper(allocIdx uint32) []byte {
+	var w wasmCodeBuf
+	w.unpackList(0, 2, 3)
+	w.unpackList(1, 4, 5)
+
+	w.localGet(2)
+	w.localGet(4)
+	w.WriteByte(0x7C)
+	w.localSet(6) // totLen = aLen + bLen
+
+	w.i64Const(16)
+	w.call(allocIdx)
+	w.localSet(7) // newHdr
+
+	// alloc max(totLen * 8, 8)
+	w.localGet(6)
+	w.i64Const(8)
+	w.WriteByte(0x7E)
+	w.call(allocIdx)
+	w.localSet(8) // newData
+
+	w.localGet(7)
+	w.WriteByte(0xA7)
+	w.localGet(6)
+	w.storeI64()
+
+	w.localGet(7)
+	w.i64Const(8)
+	w.WriteByte(0x7C)
+	w.WriteByte(0xA7)
+	w.localGet(8)
+	w.storeI64()
+
+	// Copy a
+	w.i64Const(0)
+	w.localSet(9)
+	w.WriteByte(0x02)
+	w.WriteByte(0x40)
+	w.WriteByte(0x03)
+	w.WriteByte(0x40)
+	w.localGet(9)
+	w.localGet(2)
+	w.WriteByte(0x59)
+	w.WriteByte(0x0D)
+	writeULEB128(&w.Buffer, 1)
+
+	w.localGet(8)
+	w.localGet(9)
+	w.i64Const(8)
+	w.WriteByte(0x7E)
+	w.WriteByte(0x7C)
+	w.WriteByte(0xA7)
+	w.localGet(3)
+	w.localGet(9)
+	w.i64Const(8)
+	w.WriteByte(0x7E)
+	w.WriteByte(0x7C)
+	w.WriteByte(0xA7)
+	w.loadI64()
+	w.storeI64()
+
+	w.localGet(9)
+	w.i64Const(1)
+	w.WriteByte(0x7C)
+	w.localSet(9)
+	w.WriteByte(0x0C)
+	writeULEB128(&w.Buffer, 0)
+	w.WriteByte(0x0B)
+	w.WriteByte(0x0B)
+
+	// Copy b into newData[aLen + i]
+	w.i64Const(0)
+	w.localSet(9)
+	w.WriteByte(0x02)
+	w.WriteByte(0x40)
+	w.WriteByte(0x03)
+	w.WriteByte(0x40)
+	w.localGet(9)
+	w.localGet(4)
+	w.WriteByte(0x59)
+	w.WriteByte(0x0D)
+	writeULEB128(&w.Buffer, 1)
+
+	w.localGet(8)
+	w.localGet(2)
+	w.localGet(9)
+	w.WriteByte(0x7C)
+	w.i64Const(8)
+	w.WriteByte(0x7E)
+	w.WriteByte(0x7C)
+	w.WriteByte(0xA7)
+	w.localGet(5)
+	w.localGet(9)
+	w.i64Const(8)
+	w.WriteByte(0x7E)
+	w.WriteByte(0x7C)
+	w.WriteByte(0xA7)
+	w.loadI64()
+	w.storeI64()
+
+	w.localGet(9)
+	w.i64Const(1)
+	w.WriteByte(0x7C)
+	w.localSet(9)
+	w.WriteByte(0x0C)
+	writeULEB128(&w.Buffer, 0)
+	w.WriteByte(0x0B)
+	w.WriteByte(0x0B)
+
+	w.localGet(7)
+	return w.finish(8)
+}

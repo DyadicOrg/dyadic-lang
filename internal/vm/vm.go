@@ -106,9 +106,33 @@ func Compile(mod *ir.IRModule) (*BytecodeModule, error) {
 	c := &bcCompiler{
 		bm:    bm,
 		enums: make(map[string]ir.IREnum, len(mod.Enums)),
+		funcs: make(map[string]bool, len(mod.Functions)),
 	}
 	for _, e := range mod.Enums {
 		c.enums[e.Name] = e
+	}
+	if _, ok := c.enums["Option"]; !ok {
+		c.enums["Option"] = ir.IREnum{
+			Name: "Option",
+			Variants: []ir.IREnumVariant{
+				{Name: "None"},
+				{Name: "Some", Fields: []string{"T"}},
+			},
+		}
+	}
+	if _, ok := c.enums["Result"]; !ok {
+		c.enums["Result"] = ir.IREnum{
+			Name: "Result",
+			Variants: []ir.IREnumVariant{
+				{Name: "Ok", Fields: []string{"T"}},
+				{Name: "Err", Fields: []string{"E"}},
+			},
+		}
+	}
+	for _, fn := range mod.Functions {
+		if !fn.Effectful {
+			c.funcs[fn.Name] = true
+		}
 	}
 	for _, fn := range mod.Functions {
 		if fn.Effectful {
@@ -130,6 +154,7 @@ func Compile(mod *ir.IRModule) (*BytecodeModule, error) {
 type bcCompiler struct {
 	bm       *bcCompilerModuleAlias
 	enums    map[string]ir.IREnum
+	funcs    map[string]bool
 	lambdaID int
 }
 
@@ -386,14 +411,14 @@ func (b *chunkBuilder) compileExpr(expr ir.IRExpr) error {
 			b.emit(Instr{Op: OpLoad, ArgA: slot, SArg: expr.Name})
 			return nil
 		}
-		if _, isFunc := b.parent.bm.Chunks[expr.Name]; isFunc {
+		if b.parent.funcs[expr.Name] {
 			b.emit(Instr{Op: OpMakeClosure, SArg: expr.Name})
 			return nil
 		}
 		b.emit(Instr{Op: OpLoad, ArgA: -1, SArg: expr.Name})
 		return nil
 	case "enum_unit":
-		if dot := strings.IndexByte(expr.Name, '.'); dot > 0 {
+		if dot := strings.LastIndexByte(expr.Name, '.'); dot > 0 {
 			b.emit(Instr{Op: OpMakeEnum, ArgA: 0, SArg: expr.Name})
 			return nil
 		}
@@ -446,7 +471,7 @@ func (b *chunkBuilder) compileExpr(expr ir.IRExpr) error {
 			return err
 		}
 		switch expr.Name {
-		case "!":
+		case "!", "not":
 			b.emit(Instr{Op: OpNot})
 		case "-":
 			b.emit(Instr{Op: OpNeg})
@@ -517,7 +542,19 @@ func (b *chunkBuilder) compileExpr(expr ir.IRExpr) error {
 		b.emit(Instr{Op: OpTryUnwrap})
 		return nil
 	case "call":
-		if dot := strings.IndexByte(expr.Name, '.'); dot > 0 {
+		if expr.Name == "" && expr.Cond != nil {
+			if err := b.compileExpr(*expr.Cond); err != nil {
+				return err
+			}
+			for _, a := range expr.Args {
+				if err := b.compileExpr(a); err != nil {
+					return err
+				}
+			}
+			b.emit(Instr{Op: OpCallValue, ArgA: len(expr.Args)})
+			return nil
+		}
+		if dot := strings.LastIndexByte(expr.Name, '.'); dot > 0 {
 			if _, isEnum := b.parent.enums[expr.Name[:dot]]; isEnum {
 				for _, a := range expr.Args {
 					if err := b.compileExpr(a); err != nil {
@@ -530,6 +567,16 @@ func (b *chunkBuilder) compileExpr(expr ir.IRExpr) error {
 		}
 		if slot, isLocalVar := b.slotMap[expr.Name]; isLocalVar {
 			b.emit(Instr{Op: OpLoad, ArgA: slot, SArg: expr.Name})
+			for _, a := range expr.Args {
+				if err := b.compileExpr(a); err != nil {
+					return err
+				}
+			}
+			b.emit(Instr{Op: OpCallValue, ArgA: len(expr.Args)})
+			return nil
+		}
+		if !b.parent.funcs[expr.Name] && !isVMBuiltin(expr.Name) {
+			b.emit(Instr{Op: OpLoad, ArgA: -1, SArg: expr.Name})
 			for _, a := range expr.Args {
 				if err := b.compileExpr(a); err != nil {
 					return err
@@ -937,7 +984,7 @@ func runChunk(bm *BytecodeModule, chunkName string, args []any, captured map[str
 		case OpMatchEnum:
 			subj := pop()
 			if ev, ok := subj.(EnumVal); ok {
-				if dot := strings.IndexByte(ins.SArg, '.'); dot > 0 {
+				if dot := strings.LastIndexByte(ins.SArg, '.'); dot > 0 {
 					push(ev.Enum == ins.SArg[:dot] && ev.Variant == ins.SArg[dot+1:])
 				} else {
 					push(ev.Variant == ins.SArg)
@@ -953,7 +1000,10 @@ func runChunk(bm *BytecodeModule, chunkName string, args []any, captured map[str
 				push(int64(0))
 			}
 		case OpMakeClosure:
-			snap := make(map[string]any, len(ch.Locals))
+			snap := make(map[string]any, len(captured)+len(ch.Locals))
+			for k, v := range captured {
+				snap[k] = v
+			}
 			for idx, name := range ch.Locals {
 				if name != "" && idx < len(locals) {
 					snap[name] = locals[idx]
@@ -994,9 +1044,25 @@ func runChunk(bm *BytecodeModule, chunkName string, args []any, captured map[str
 	return pop(), nil
 }
 
+func isVMBuiltin(name string) bool {
+	switch name {
+	case "len", "str_len", "str", "to_str", "int", "float",
+		"contains", "contains_str", "sha256", "range",
+		"map", "filter", "fold", "sum", "join", "trim", "replace",
+		"lower", "upper", "starts_with", "ends_with", "push", "slice",
+		"keys", "has_key", "split", "values", "merge", "concat",
+		"reverse", "sort", "min", "max", "unique",
+		"json_encode", "json_encode_value", "json_decode",
+		"any", "all", "assert", "assert_eq":
+		return true
+	default:
+		return false
+	}
+}
+
 func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *int, maxSteps int) (any, error) {
 	switch name {
-	case "len":
+	case "len", "str_len":
 		if len(args) == 0 {
 			return int64(0), nil
 		}
@@ -1009,7 +1075,7 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 			return int64(len(v)), nil
 		}
 		return int64(0), nil
-	case "str":
+	case "str", "to_str":
 		if len(args) == 0 {
 			return "", nil
 		}
@@ -1020,7 +1086,7 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 		}
 		iv, _ := strconv.ParseInt(asString(args[0]), 10, 64)
 		return iv, nil
-	case "contains":
+	case "contains", "contains_str":
 		if len(args) < 2 {
 			return false, nil
 		}
@@ -1145,7 +1211,12 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 	case "ends_with":
 		return len(args) >= 2 && strings.HasSuffix(asString(args[0]), asString(args[1])), nil
 	case "push":
-		base := append([]any(nil), args[0].([]any)...)
+		var base []any
+		if len(args) > 0 {
+			if arr, ok := args[0].([]any); ok {
+				base = append([]any(nil), arr...)
+			}
+		}
 		if len(args) > 1 {
 			base = append(base, args[1])
 		}
@@ -1154,8 +1225,27 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 		sIdx, _ := asInt64(args[1])
 		eIdx, _ := asInt64(args[2])
 		if s, ok := args[0].(string); ok {
-			r := []rune(s)
+			isASCII := true
+			for bi := 0; bi < len(s); bi++ {
+				if s[bi] >= 0x80 {
+					isASCII = false
+					break
+				}
+			}
 			lo, hi := int(sIdx), int(eIdx)
+			if isASCII {
+				if lo < 0 {
+					lo = 0
+				}
+				if hi > len(s) {
+					hi = len(s)
+				}
+				if lo > hi {
+					return "", nil
+				}
+				return s[lo:hi], nil
+			}
+			r := []rune(s)
 			if lo < 0 {
 				lo = 0
 			}
@@ -1242,6 +1332,15 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 		}
 		return out, nil
 	case "concat":
+		if len(args) > 0 {
+			if _, isStr := args[0].(string); isStr {
+				var sb strings.Builder
+				for _, arg := range args {
+					sb.WriteString(asString(arg))
+				}
+				return sb.String(), nil
+			}
+		}
 		var out []any
 		for _, arg := range args {
 			if arr, ok := arg.([]any); ok {
@@ -1322,7 +1421,7 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 			}
 		}
 		return out, nil
-	case "json_encode":
+	case "json_encode", "json_encode_value":
 		if len(args) == 0 {
 			return "null", nil
 		}
@@ -1558,6 +1657,10 @@ func asString(v any) string {
 		return strconv.FormatInt(x, 10)
 	case int:
 		return strconv.Itoa(x)
+	case float64:
+		return strconv.FormatFloat(x, 'g', -1, 64)
+	case json.Number:
+		return x.String()
 	case bool:
 		return strconv.FormatBool(x)
 	case EnumVal:

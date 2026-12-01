@@ -429,6 +429,98 @@ func emitListPushHelper(allocIdx uint32) []byte {
 	return full.Bytes()
 }
 
+func lookupArmVariant(wf *wasmFunc, subjKind string, arm ir.IRMatchArm) (wasmVariantMeta, bool) {
+	if arm.Pattern == "_" || arm.LitKind != "" {
+		return wasmVariantMeta{}, false
+	}
+	if arm.EnumName != "" {
+		m, ok := wf.VariantByQual[arm.EnumName+"."+arm.Pattern]
+		return m, ok
+	}
+	if strings.HasPrefix(subjKind, "enum:") {
+		ename := enumNameOfKind(subjKind)
+		m, ok := wf.VariantByQual[ename+"."+arm.Pattern]
+		return m, ok
+	}
+	if len(arm.Binds) > 0 || (len(arm.Pattern) > 0 && arm.Pattern[0] >= 'A' && arm.Pattern[0] <= 'Z') {
+		for _, m := range wf.VariantByQual {
+			if m.EnumName != "" {
+				if m2, ok := wf.VariantByQual[m.EnumName+"."+arm.Pattern]; ok {
+					return m2, true
+				}
+			}
+		}
+	}
+	return wasmVariantMeta{}, false
+}
+
+func inferMatchKind(wf *wasmFunc, expr ir.IRExpr) string {
+	subjKind := ""
+	if expr.Cond != nil {
+		subjKind = inferExprKind(wf, *expr.Cond)
+	}
+	best := "i64"
+	for _, arm := range expr.Arms {
+		binds := arm.Binds
+		if len(binds) == 0 && arm.Bind != "" {
+			binds = []string{arm.Bind}
+		}
+		var saved map[string]string
+		if len(binds) > 0 || (arm.LitKind == "" && arm.Pattern != "_" && arm.EnumName == "" && len(arm.Pattern) > 0 && arm.Pattern[0] >= 'a' && arm.Pattern[0] <= 'z') {
+			saved = make(map[string]string)
+			saveSet := func(name, k string) {
+				if prev, ok := wf.LocalKind[name]; ok {
+					saved[name] = prev
+				} else {
+					saved[name] = ""
+				}
+				wf.LocalKind[name] = k
+			}
+			if len(binds) > 0 {
+				if meta, ok := lookupArmVariant(wf, subjKind, arm); ok {
+					for bi, bname := range binds {
+						fldKind := "i64"
+						if bi < len(meta.Fields) {
+							fldKind = semanticKindOf(meta.Fields[bi], wf.TypeByName, wf.EnumByName)
+							if fldKind == "i64" && bi == 0 && meta.Fields[bi] != "Int" && meta.Fields[bi] != "Duration" && meta.Fields[bi] != "Cost" {
+								if inner := enumInnerKind(subjKind); inner != "" {
+									fldKind = inner
+								}
+							}
+						}
+						saveSet(bname, fldKind)
+					}
+				}
+			} else if arm.Pattern != "_" {
+				saveSet(arm.Pattern, subjKind)
+			}
+		}
+		var ak string
+		if len(arm.Stmts) > 0 {
+			last := arm.Stmts[len(arm.Stmts)-1]
+			if last.Expr != nil {
+				ak = inferExprKind(wf, *last.Expr)
+			}
+		} else if arm.Body.Kind != "" {
+			ak = inferExprKind(wf, arm.Body)
+		}
+		for name, prev := range saved {
+			if prev == "" {
+				delete(wf.LocalKind, name)
+			} else {
+				wf.LocalKind[name] = prev
+			}
+		}
+		if ak == "f64" || ak == "str" || strings.HasPrefix(ak, "enum:") || strings.HasPrefix(ak, "struct:") || strings.HasPrefix(ak, "list:") || ak == "list" {
+			return ak
+		}
+		if ak != "" {
+			best = ak
+		}
+	}
+	return best
+}
+
 func emitMatchExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 	if expr.Cond == nil {
 		return fmt.Errorf("wasm match missing subject")
@@ -476,37 +568,8 @@ func emitMatchArms(code *bytes.Buffer, wf *wasmFunc, arms []ir.IRMatchArm, subjS
 	code.WriteByte(0x40)
 	missDepth := wf.BlockDepth
 
-	isEnumArm := false
-	var meta wasmVariantMeta
-	var matchedMeta bool
-
-	if arm.Pattern != "_" && arm.LitKind == "" {
-		if arm.EnumName != "" {
-			if m, ok := wf.VariantByQual[arm.EnumName+"."+arm.Pattern]; ok {
-				isEnumArm = true
-				meta = m
-				matchedMeta = true
-			}
-		} else if strings.HasPrefix(subjKind, "enum:") {
-			ename := strings.TrimPrefix(subjKind, "enum:")
-			if m, ok := wf.VariantByQual[ename+"."+arm.Pattern]; ok {
-				isEnumArm = true
-				meta = m
-				matchedMeta = true
-			}
-		} else if len(arm.Binds) > 0 || (len(arm.Pattern) > 0 && arm.Pattern[0] >= 'A' && arm.Pattern[0] <= 'Z') {
-			for _, m := range wf.VariantByQual {
-				if m.EnumName != "" {
-					if m2, ok := wf.VariantByQual[m.EnumName+"."+arm.Pattern]; ok {
-						isEnumArm = true
-						meta = m2
-						matchedMeta = true
-						break
-					}
-				}
-			}
-		}
-	}
+	meta, matchedMeta := lookupArmVariant(wf, subjKind, arm)
+	isEnumArm := matchedMeta
 
 	if arm.Pattern == "_" {
 		// always matches
@@ -531,6 +594,11 @@ func emitMatchArms(code *bytes.Buffer, wf *wasmFunc, arms []ir.IRMatchArm, subjS
 			fldKind := "i64"
 			if bi < len(meta.Fields) {
 				fldKind = semanticKindOf(meta.Fields[bi], wf.TypeByName, wf.EnumByName)
+				if fldKind == "i64" && bi == 0 && meta.Fields[bi] != "Int" && meta.Fields[bi] != "Duration" && meta.Fields[bi] != "Cost" {
+					if inner := enumInnerKind(subjKind); inner != "" {
+						fldKind = inner
+					}
+				}
 			}
 			bslot := wf.ensureLocal(bname, fldKind)
 			code.WriteByte(0x20)
@@ -557,6 +625,14 @@ func emitMatchArms(code *bytes.Buffer, wf *wasmFunc, arms []ir.IRMatchArm, subjS
 			code.WriteByte(0x42)
 			writeSLEB128(code, iv)
 			code.WriteByte(0x52) // i64.ne
+			code.WriteByte(0x0D)
+			writeULEB128(code, uint64(wf.BlockDepth-missDepth))
+		case "float":
+			fv, _ := strconv.ParseFloat(arm.Pattern, 64)
+			code.WriteByte(0x20)
+			writeULEB128(code, uint64(subjSlot))
+			emitF64Const(code, fv)
+			code.WriteByte(0x62) // f64.ne
 			code.WriteByte(0x0D)
 			writeULEB128(code, uint64(wf.BlockDepth-missDepth))
 		case "bool":
@@ -614,8 +690,14 @@ func emitMatchArms(code *bytes.Buffer, wf *wasmFunc, arms []ir.IRMatchArm, subjS
 			}
 		}
 	} else if arm.Body.Kind != "" {
-		if err := emitExpr(code, wf, arm.Body); err != nil {
-			return err
+		if resType == wasmTypeF64 {
+			if err := emitExprAsF64(code, wf, arm.Body); err != nil {
+				return err
+			}
+		} else {
+			if err := emitExpr(code, wf, arm.Body); err != nil {
+				return err
+			}
 		}
 	} else {
 		if resType == wasmTypeF64 {

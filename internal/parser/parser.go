@@ -12,10 +12,11 @@ import (
 )
 
 type parser struct {
-	kind         project.FileKind
-	tokens       []lexer.Token
-	pos          int
-	inMatchGuard bool
+	kind             project.FileKind
+	tokens           []lexer.Token
+	pos              int
+	inMatchGuard     bool
+	noEmptyStructLit bool
 }
 
 // ParseFile parses source tokens enforcing the structural rules for kind.
@@ -84,6 +85,50 @@ func isSoftKeyword(k lexer.Kind) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func isWordKind(k lexer.Kind) bool {
+	if k == lexer.Ident || isSoftKeyword(k) {
+		return true
+	}
+	s := string(k)
+	return len(s) > 0 && s[0] >= 'a' && s[0] <= 'z'
+}
+
+func flattenIdentChain(e ast.Expr) (string, bool) {
+	switch t := e.(type) {
+	case *ast.IdentExpr:
+		return t.Name, t.Name != ""
+	case *ast.FieldExpr:
+		prefix, ok := flattenIdentChain(t.Target)
+		if !ok || t.Field == "" {
+			return "", false
+		}
+		return prefix + "." + t.Field, true
+	default:
+		return "", false
+	}
+}
+
+func flattenStructTarget(e ast.Expr) (string, bool) {
+	switch t := e.(type) {
+	case *ast.IdentExpr:
+		if len(t.Name) > 0 && t.Name[0] >= 'A' && t.Name[0] <= 'Z' {
+			return t.Name, true
+		}
+		return "", false
+	case *ast.FieldExpr:
+		if len(t.Field) == 0 || t.Field[0] < 'A' || t.Field[0] > 'Z' {
+			return "", false
+		}
+		prefix, ok := flattenIdentChain(t.Target)
+		if !ok {
+			return "", false
+		}
+		return prefix + "." + t.Field, true
+	default:
+		return "", false
 	}
 }
 
@@ -306,12 +351,21 @@ func (p *parser) parseIdentOrKeywordWord() (string, error) {
 	return t.Lexeme, nil
 }
 
+func (p *parser) parseStructFieldKey(ctx string) (lexer.Token, error) {
+	t := p.cur()
+	if isWordKind(t.Kind) {
+		p.advance()
+		return t, nil
+	}
+	return t, fmt.Errorf("%s: expected identifier %s, got %s (%q)", t.Span, ctx, t.Kind, t.Lexeme)
+}
+
 func (p *parser) parseTypeRef() (ast.TypeRef, error) {
 	t := p.cur()
 	if p.match(lexer.LBrace) {
 		var fields []ast.Field
 		for !p.check(lexer.RBrace) {
-			fnTok, err := p.expectIdent("record field name")
+			fnTok, err := p.parseStructFieldKey("record field name")
 			if err != nil {
 				return ast.TypeRef{}, err
 			}
@@ -357,7 +411,7 @@ func (p *parser) parseTypeRef() (ast.TypeRef, error) {
 		}
 		return ast.TypeRef{Name: "Fn", IsFunc: true, Params: params, Return: &ret, Span: t.Span}, nil
 	}
-	name, err := p.parseIdentOrKeywordWord()
+	name, err := p.parseDottedName()
 	if err != nil {
 		return ast.TypeRef{}, err
 	}
@@ -789,6 +843,9 @@ func (p *parser) parseFuncOrWorkflow(pub, speculatable bool) (ast.Decl, error) {
 }
 
 func (p *parser) parseBlockBody() ([]ast.Stmt, error) {
+	prevNoEmpty := p.noEmptyStructLit
+	p.noEmptyStructLit = false
+	defer func() { p.noEmptyStructLit = prevNoEmpty }()
 	var stmts []ast.Stmt
 	for !p.check(lexer.RBrace) && !p.check(lexer.EOF) {
 		st, err := p.parseStmt()
@@ -847,7 +904,10 @@ func (p *parser) parseStmt() (ast.Stmt, error) {
 		if _, err := p.expect(lexer.In, "after loop variable"); err != nil {
 			return nil, err
 		}
+		prevNoEmpty := p.noEmptyStructLit
+		p.noEmptyStructLit = true
 		iterExpr, err := p.parseExpr()
+		p.noEmptyStructLit = prevNoEmpty
 		if err != nil {
 			return nil, err
 		}
@@ -865,7 +925,10 @@ func (p *parser) parseStmt() (ast.Stmt, error) {
 	}
 	if p.check(lexer.While) {
 		span := p.advance().Span
+		prevNoEmpty := p.noEmptyStructLit
+		p.noEmptyStructLit = true
 		cond, err := p.parseExpr()
+		p.noEmptyStructLit = prevNoEmpty
 		if err != nil {
 			return nil, err
 		}
@@ -1207,12 +1270,15 @@ func (p *parser) parsePostfix() (ast.Expr, error) {
 		if p.check(lexer.LParen) && (p.pos == 0 || p.cur().Span.Line == p.tokens[p.pos-1].Span.Line) {
 			p.advance()
 			prevGuard := p.inMatchGuard
+			prevNoEmpty := p.noEmptyStructLit
 			p.inMatchGuard = false
+			p.noEmptyStructLit = false
 			var args []ast.Expr
 			for !p.check(lexer.RParen) {
 				arg, err := p.parseExpr()
 				if err != nil {
 					p.inMatchGuard = prevGuard
+					p.noEmptyStructLit = prevNoEmpty
 					return nil, err
 				}
 				args = append(args, arg)
@@ -1221,6 +1287,7 @@ func (p *parser) parsePostfix() (ast.Expr, error) {
 				}
 			}
 			p.inMatchGuard = prevGuard
+			p.noEmptyStructLit = prevNoEmpty
 			if _, err := p.expect(lexer.RParen, "closing call arguments"); err != nil {
 				return nil, err
 			}
@@ -1230,9 +1297,12 @@ func (p *parser) parsePostfix() (ast.Expr, error) {
 		if p.check(lexer.LBracket) && (p.pos == 0 || p.cur().Span.Line == p.tokens[p.pos-1].Span.Line) {
 			p.advance()
 			prevGuard := p.inMatchGuard
+			prevNoEmpty := p.noEmptyStructLit
 			p.inMatchGuard = false
+			p.noEmptyStructLit = false
 			idx, err := p.parseExpr()
 			p.inMatchGuard = prevGuard
+			p.noEmptyStructLit = prevNoEmpty
 			if err != nil {
 				return nil, err
 			}
@@ -1243,13 +1313,17 @@ func (p *parser) parsePostfix() (ast.Expr, error) {
 			continue
 		}
 		if p.check(lexer.LBrace) && (p.pos == 0 || p.cur().Span.Line == p.tokens[p.pos-1].Span.Line) {
-			if id, ok := expr.(*ast.IdentExpr); ok && len(id.Name) > 0 && id.Name[0] >= 'A' && id.Name[0] <= 'Z' {
-				fields, err := p.parseStructFields()
-				if err != nil {
-					return nil, err
+			if typeName, ok := flattenStructTarget(expr); ok {
+				looksLikeStructLit := (p.peekKind(1) == lexer.RBrace && !p.noEmptyStructLit) ||
+					(isWordKind(p.peekKind(1)) && p.peekKind(2) == lexer.Colon)
+				if looksLikeStructLit {
+					fields, err := p.parseStructFields()
+					if err != nil {
+						return nil, err
+					}
+					expr = &ast.StructExpr{TypeName: typeName, Fields: fields, Span: expr.GetSpan()}
+					continue
 				}
-				expr = &ast.StructExpr{TypeName: id.Name, Fields: fields, Span: id.Span}
-				continue
 			}
 		}
 		if p.check(lexer.Question) && (p.pos == 0 || p.cur().Span.Line == p.tokens[p.pos-1].Span.Line) {
@@ -1266,9 +1340,12 @@ func (p *parser) parseStructFields() ([]ast.StructFieldInit, error) {
 	if _, err := p.expect(lexer.LBrace, "opening struct literal"); err != nil {
 		return nil, err
 	}
+	prevNoEmpty := p.noEmptyStructLit
+	p.noEmptyStructLit = false
+	defer func() { p.noEmptyStructLit = prevNoEmpty }()
 	var fields []ast.StructFieldInit
 	for !p.check(lexer.RBrace) {
-		fnTok, err := p.expectIdent("struct field")
+		fnTok, err := p.parseStructFieldKey("struct field")
 		if err != nil {
 			return nil, err
 		}
@@ -1320,17 +1397,22 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 		return &ast.LiteralExpr{Kind: "bool", Value: tok.Kind == lexer.True, Span: tok.Span}, nil
 	case lexer.LParen:
 		prevGuard := p.inMatchGuard
+		prevNoEmpty := p.noEmptyStructLit
 		p.inMatchGuard = false
+		p.noEmptyStructLit = false
 		if lam, ok, err := p.tryParseLambda(); err != nil {
 			p.inMatchGuard = prevGuard
+			p.noEmptyStructLit = prevNoEmpty
 			return nil, err
 		} else if ok {
 			p.inMatchGuard = prevGuard
+			p.noEmptyStructLit = prevNoEmpty
 			return lam, nil
 		}
 		p.advance()
 		inner, err := p.parseExpr()
 		p.inMatchGuard = prevGuard
+		p.noEmptyStructLit = prevNoEmpty
 		if err != nil {
 			return nil, err
 		}
@@ -1343,12 +1425,15 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 	case lexer.LBracket:
 		span := p.advance().Span
 		prevGuard := p.inMatchGuard
+		prevNoEmpty := p.noEmptyStructLit
 		p.inMatchGuard = false
+		p.noEmptyStructLit = false
 		var items []ast.Expr
 		for !p.check(lexer.RBracket) {
 			it, err := p.parseExpr()
 			if err != nil {
 				p.inMatchGuard = prevGuard
+				p.noEmptyStructLit = prevNoEmpty
 				return nil, err
 			}
 			items = append(items, it)
@@ -1357,6 +1442,7 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 			}
 		}
 		p.inMatchGuard = prevGuard
+		p.noEmptyStructLit = prevNoEmpty
 		if _, err := p.expect(lexer.RBracket, "closing list literal"); err != nil {
 			return nil, err
 		}
@@ -1392,7 +1478,10 @@ func (p *parser) parsePrimary() (ast.Expr, error) {
 
 func (p *parser) parseIfExpr() (ast.Expr, error) {
 	span := p.advance().Span
+	prevNoEmpty := p.noEmptyStructLit
+	p.noEmptyStructLit = true
 	cond, err := p.parseExpr()
+	p.noEmptyStructLit = prevNoEmpty
 	if err != nil {
 		return nil, err
 	}
@@ -1432,7 +1521,10 @@ func (p *parser) parseIfExpr() (ast.Expr, error) {
 
 func (p *parser) parseMatchExpr() (ast.Expr, error) {
 	span := p.advance().Span
+	prevNoEmpty := p.noEmptyStructLit
+	p.noEmptyStructLit = true
 	subj, err := p.parseExpr()
+	p.noEmptyStructLit = prevNoEmpty
 	if err != nil {
 		return nil, err
 	}
@@ -1467,6 +1559,25 @@ func (p *parser) parseMatchArm() (ast.MatchArm, error) {
 		p.advance()
 		arm.Pattern = tok.Lexeme
 		arm.LitKind = "int"
+	case lexer.Float:
+		p.advance()
+		arm.Pattern = tok.Lexeme
+		arm.LitKind = "float"
+	case lexer.Minus:
+		p.advance()
+		numTok := p.cur()
+		switch numTok.Kind {
+		case lexer.Int:
+			p.advance()
+			arm.Pattern = "-" + numTok.Lexeme
+			arm.LitKind = "int"
+		case lexer.Float:
+			p.advance()
+			arm.Pattern = "-" + numTok.Lexeme
+			arm.LitKind = "float"
+		default:
+			return arm, fmt.Errorf("%s: expected numeric literal after '-' in match pattern, got %s (%q)", numTok.Span, numTok.Kind, numTok.Lexeme)
+		}
 	case lexer.True, lexer.False:
 		p.advance()
 		arm.Pattern = tok.Lexeme
@@ -1476,15 +1587,19 @@ func (p *parser) parseMatchArm() (ast.MatchArm, error) {
 		if err != nil {
 			return arm, err
 		}
-		if p.match(lexer.Dot) {
-			second, err := p.expectIdent("enum variant pattern")
+		parts := []string{first.Lexeme}
+		for p.match(lexer.Dot) {
+			nextTok, err := p.expectIdent("enum variant pattern")
 			if err != nil {
 				return arm, err
 			}
-			arm.EnumName = first.Lexeme
-			arm.Pattern = second.Lexeme
+			parts = append(parts, nextTok.Lexeme)
+		}
+		if len(parts) > 1 {
+			arm.EnumName = strings.Join(parts[:len(parts)-1], ".")
+			arm.Pattern = parts[len(parts)-1]
 		} else {
-			arm.Pattern = first.Lexeme
+			arm.Pattern = parts[0]
 		}
 		if p.match(lexer.LParen) {
 			for !p.check(lexer.RParen) {
@@ -1508,9 +1623,12 @@ func (p *parser) parseMatchArm() (ast.MatchArm, error) {
 
 	if p.match(lexer.When) {
 		prevGuard := p.inMatchGuard
+		prevNoEmpty := p.noEmptyStructLit
 		p.inMatchGuard = true
+		p.noEmptyStructLit = true
 		guard, err := p.parseExpr()
 		p.inMatchGuard = prevGuard
+		p.noEmptyStructLit = prevNoEmpty
 		if err != nil {
 			return arm, err
 		}
@@ -1540,6 +1658,9 @@ func (p *parser) parseMatchArm() (ast.MatchArm, error) {
 
 func (p *parser) parseMapLiteral() (ast.Expr, error) {
 	span := p.advance().Span
+	prevNoEmpty := p.noEmptyStructLit
+	p.noEmptyStructLit = false
+	defer func() { p.noEmptyStructLit = prevNoEmpty }()
 	if p.match(lexer.Colon) {
 		if _, err := p.expect(lexer.RBrace, "closing empty map literal"); err != nil {
 			return nil, err
