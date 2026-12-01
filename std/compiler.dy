@@ -12,6 +12,34 @@ pub type CompiledCap = {
   name: Str,
   effect: Str,
   risk: Str,
+  hosts: List<Str>,
+  paths: List<Str>,
+  commands: List<Str>,
+}
+
+pub type CompiledRole = {
+  name: Str,
+  model: Str,
+  fallback: List<Str>,
+  free_only: Bool,
+}
+
+pub type CompiledAgent = {
+  name: Str,
+  role: Str,
+  caps: List<Str>,
+  instructions: Str,
+  memory: Bool,
+}
+
+pub type CompiledBudget = {
+  name: Str,
+  calls: Int,
+  nodes: Int,
+  concurrency: Int,
+  cost_usd: Float,
+  has_cost: Bool,
+  wall_ms: Int,
 }
 
 pub type CompiledStmt = {
@@ -22,6 +50,7 @@ pub type CompiledStmt = {
   args: List<Str>,
   call_args: List<Map<Str, Any>>,
   has_effect: Bool,
+  mod_when_has_effect: Bool,
   ir_stmt: Map<Str, Any>,
 }
 
@@ -38,19 +67,38 @@ pub type CompiledDecl = {
   name: Str,
   pub_flag: Bool,
   effectful: Bool,
+  speculatable: Bool,
+  has_body: Bool,
+  type_params: List<Str>,
   params: List<CompiledParam>,
   return_type: Str,
   caps: List<Str>,
+  budget_ref: Str,
+  budget_inline: Map<Str, Any>,
+  has_budget_inline: Bool,
+  agents: List<CompiledAgent>,
+  stmts: List<CompiledStmt>,
+}
+
+pub type CompiledTest = {
+  name: Str,
   stmts: List<CompiledStmt>,
 }
 
 pub type CompiledProgram = {
   module_name: Str,
+  system_mode: Str,
+  system_audit: Str,
+  rules: List<Map<Str, Any>>,
   imports: List<Str>,
   caps: List<CompiledCap>,
+  roles: List<CompiledRole>,
+  agents: List<CompiledAgent>,
+  budgets: List<CompiledBudget>,
   ir_types: List<Map<Str, Any>>,
   ir_enums: List<Map<Str, Any>>,
   decls: List<CompiledDecl>,
+  tests: List<CompiledTest>,
 }
 
 fn is_upper_start(s: Str) -> Bool {
@@ -101,6 +149,33 @@ type DeclStep = {
   next: Int,
 }
 
+type RoleStep = {
+  role_decl: CompiledRole,
+  next: Int,
+}
+
+type AgentStep = {
+  agent_decl: CompiledAgent,
+  next: Int,
+}
+
+type BudgetStep = {
+  budget_decl: CompiledBudget,
+  next: Int,
+}
+
+type ModStep = {
+  mod: Map<Str, Any>,
+  has_mod: Bool,
+  has_effect: Bool,
+  next: Int,
+}
+
+type StrListStep = {
+  items: List<Str>,
+  next: Int,
+}
+
 fn tok_lex(toks: List<Token>, pos: Int) -> Str {
   if pos >= 0 && pos < len(toks) {
     toks[pos].lexeme
@@ -131,26 +206,64 @@ fn parse_type_text(toks: List<Token>, pos: Int) -> Result<TypeStep, Str> {
   if pos >= len(toks) {
     return Result.Err("expected type name")
   }
-  let out = tok_lex(toks, pos)
-  pos += 1
-  let depth = 0
+  let head = tok_lex(toks, pos)
+  if head == "fn" && pos + 1 < len(toks) && tok_lex(toks, pos + 1) == "(" {
+    let cur = pos + 2
+    let ptypes = ""
+    let first = true
+    while cur < len(toks) && tok_lex(toks, cur) != ")" {
+      if !first {
+        ptypes = ptypes + ", "
+      }
+      first = false
+      let ps = parse_type_text(toks, cur)?
+      ptypes = ptypes + ps.type_text
+      cur = ps.next
+      if tok_lex(toks, cur) == "," {
+        cur += 1
+      } else if tok_lex(toks, cur) != ")" {
+        return Result.Err("expected ',' or ')' in function type")
+      }
+    }
+    if tok_lex(toks, cur) != ")" {
+      return Result.Err("unterminated function type parameter list")
+    }
+    cur += 1
+    let rtype = "Void"
+    if cur < len(toks) && tok_lex(toks, cur) == "->" {
+      let rs = parse_type_text(toks, cur + 1)?
+      rtype = rs.type_text
+      cur = rs.next
+    }
+    return Result.Ok(TypeStep { type_text: "fn(" + ptypes + ") -> " + rtype, next: cur })
+  }
+
+  let ds = parse_dotted(toks, pos)?
+  let out = ds.path
+  pos = ds.next
   if pos < len(toks) && tok_lex(toks, pos) == "<" {
-    depth = 1
     out = out + "<"
     pos += 1
-    while pos < len(toks) && depth > 0 {
-      let lx = tok_lex(toks, pos)
-      if lx == "<" {
-        depth += 1
-      } else if lx == ">" {
-        depth -= 1
+    let first = true
+    while pos < len(toks) && tok_lex(toks, pos) != ">" {
+      if !first {
+        out = out + ", "
       }
-      out = out + lx
-      pos += 1
+      first = false
+      let arg = parse_type_text(toks, pos)?
+      out = out + arg.type_text
+      pos = arg.next
+      if tok_lex(toks, pos) == "," {
+        pos += 1
+      } else if tok_lex(toks, pos) != ">" {
+        return Result.Err("expected ',' or '>' in generic type arguments")
+      }
     }
-  }
-  if depth != 0 {
-    return Result.Err("unterminated generic type argument")
+    if tok_lex(toks, pos) != ">" {
+      return Result.Err("unterminated generic type argument")
+    }
+    out = out + ">"
+    pos += 1
   }
   Result.Ok(TypeStep { type_text: out, next: pos })
 }
@@ -216,6 +329,30 @@ fn parse_with_caps(toks: List<Token>, pos: Int) -> Result<CapListStep, Str> {
   Result.Ok(CapListStep { caps: caps, next: pos + 1 })
 }
 
+fn parse_str_list(toks: List<Token>, pos: Int) -> Result<StrListStep, Str> {
+  if tok_lex(toks, pos) != "[" {
+    return Result.Err("expected '[' for string list")
+  }
+  pos += 1
+  let items: List<Str> = []
+  while pos < len(toks) && tok_lex(toks, pos) != "]" {
+    let lx = tok_lex(toks, pos)
+    if lx == "," {
+      pos += 1
+      continue
+    }
+    if token_tag(toks[pos].kind) != "str" {
+      return Result.Err("expected string literal in list near " + lx)
+    }
+    items = push(items, unquote_str(lx))
+    pos += 1
+  }
+  if tok_lex(toks, pos) != "]" {
+    return Result.Err("unterminated string list")
+  }
+  Result.Ok(StrListStep { items: items, next: pos + 1 })
+}
+
 fn parse_cap_decl(toks: List<Token>, pos: Int) -> Result<CapStep, Str> {
   pos += 1
   let cname = tok_lex(toks, pos)
@@ -229,17 +366,50 @@ fn parse_cap_decl(toks: List<Token>, pos: Int) -> Result<CapStep, Str> {
   pos += 1
   let effect = ""
   let risk = "safe"
+  let hosts: List<Str> = []
+  let paths: List<Str> = []
+  let commands: List<Str> = []
   while pos < len(toks) && tok_lex(toks, pos) != "}" {
     let field = tok_lex(toks, pos)
     if field == "effect" {
       pos += 1
+      if tok_lex(toks, pos) == ":" {
+        pos += 1
+      }
       let ps = parse_dotted(toks, pos)?
       effect = ps.path
       pos = ps.next
     } else if field == "risk" {
       pos += 1
+      if tok_lex(toks, pos) == ":" {
+        pos += 1
+      }
       risk = tok_lex(toks, pos)
       pos += 1
+    } else if field == "hosts" {
+      pos += 1
+      if tok_lex(toks, pos) == ":" {
+        pos += 1
+      }
+      let ls = parse_str_list(toks, pos)?
+      hosts = ls.items
+      pos = ls.next
+    } else if field == "paths" {
+      pos += 1
+      if tok_lex(toks, pos) == ":" {
+        pos += 1
+      }
+      let ls = parse_str_list(toks, pos)?
+      paths = ls.items
+      pos = ls.next
+    } else if field == "commands" {
+      pos += 1
+      if tok_lex(toks, pos) == ":" {
+        pos += 1
+      }
+      let ls = parse_str_list(toks, pos)?
+      commands = ls.items
+      pos = ls.next
     } else {
       pos += 1
     }
@@ -251,17 +421,322 @@ fn parse_cap_decl(toks: List<Token>, pos: Int) -> Result<CapStep, Str> {
     return Result.Err("cap " + cname + " missing effect declaration")
   }
   Result.Ok(CapStep {
-    cap_decl: CompiledCap { name: cname, effect: effect, risk: risk },
+    cap_decl: CompiledCap {
+      name: cname,
+      effect: effect,
+      risk: risk,
+      hosts: hosts,
+      paths: paths,
+      commands: commands,
+    },
     next: pos + 1,
   })
 }
 
+fn parse_duration_ms(lx: Str) -> Result<Int, Str> {
+  let n = len(lx)
+  if n >= 3 && slice(lx, n - 2, n) == "ms" {
+    return Result.Ok(int(slice(lx, 0, n - 2)))
+  }
+  if n >= 2 {
+    let u = slice(lx, n - 1, n)
+    let v = int(slice(lx, 0, n - 1))
+    if u == "s" {
+      return Result.Ok(v * 1000)
+    }
+    if u == "m" {
+      return Result.Ok(v * 60000)
+    }
+    if u == "h" {
+      return Result.Ok(v * 3600000)
+    }
+  }
+  Result.Ok(int(lx))
+}
+
+fn decode_escapes(raw: Str) -> Str {
+  let out = ""
+  let i = 0
+  let n = len(raw)
+  while i < n {
+    let ch = slice(raw, i, i + 1)
+    if ch == "\\" && i + 1 < n {
+      let nxt = slice(raw, i + 1, i + 2)
+      if nxt == "n" {
+        out = out + "\n"
+      } else if nxt == "r" {
+        out = out + "\r"
+      } else if nxt == "t" {
+        out = out + "\t"
+      } else if nxt == "\"" {
+        out = out + "\""
+      } else if nxt == "\\" {
+        out = out + "\\"
+      } else if nxt == "$" {
+        out = out + "$"
+      } else {
+        out = out + nxt
+      }
+      i += 2
+    } else {
+      out = out + ch
+      i += 1
+    }
+  }
+  out
+}
+
 fn unquote_str(lx: Str) -> Str {
   if len(lx) >= 2 && slice(lx, 0, 1) == "\"" {
+    decode_escapes(slice(lx, 1, len(lx) - 1))
+  } else {
+    lx
+  }
+}
+
+fn find_matching_paren(toks: List<Token>, open_pos: Int, end_limit: Int) -> Int {
+  if tok_lex(toks, open_pos) != "(" {
+    return -1
+  }
+  let pos = open_pos + 1
+  let pdepth = 1
+  let bdepth = 0
+  let kdepth = 0
+  while pos < end_limit {
+    let lx = tok_lex(toks, pos)
+    if lx == "(" {
+      pdepth += 1
+    } else if lx == ")" {
+      pdepth -= 1
+      if pdepth == 0 {
+        return pos
+      }
+    } else if lx == "{" {
+      bdepth += 1
+    } else if lx == "}" {
+      if bdepth > 0 {
+        bdepth -= 1
+      }
+    } else if lx == "[" {
+      kdepth += 1
+    } else if lx == "]" {
+      if kdepth > 0 {
+        kdepth -= 1
+      }
+    }
+    pos += 1
+  }
+  -1
+}
+
+type LambdaHeader = {
+  matched: Bool,
+  params: List<CompiledParam>,
+}
+
+fn try_parse_lambda_header(toks: List<Token>, open_pos: Int, close_pos: Int) -> LambdaHeader {
+  let params: List<CompiledParam> = []
+  let cur = open_pos + 1
+  while cur < close_pos {
+    if token_tag(toks[cur].kind) != "id" {
+      return LambdaHeader { matched: false, params: [] }
+    }
+    let pname = tok_lex(toks, cur)
+    cur += 1
+    let ptype = "Any"
+    if cur < close_pos && tok_lex(toks, cur) == ":" {
+      let ts = parse_type_text(toks, cur + 1)
+      match ts {
+        Ok(step) => {
+          if step.next > close_pos {
+            return LambdaHeader { matched: false, params: [] }
+          }
+          ptype = step.type_text
+          cur = step.next
+        },
+        Err(_e) => {
+          return LambdaHeader { matched: false, params: [] }
+        },
+      }
+    }
+    params = push(params, CompiledParam { name: pname, param_type: ptype })
+    if cur < close_pos {
+      if tok_lex(toks, cur) == "," {
+        cur += 1
+        if cur >= close_pos {
+          return LambdaHeader { matched: false, params: [] }
+        }
+      } else {
+        return LambdaHeader { matched: false, params: [] }
+      }
+    }
+  }
+  LambdaHeader { matched: true, params: params }
+}
+
+fn parse_lambda_body(toks: List<Token>, body_pos: Int, end_limit: Int, lparams: List<CompiledParam>) -> Result<ExprStep, Str> {
+  let ir_params: List<Map<Str, Any>> = []
+  for p in lparams {
+    ir_params = push(ir_params, {"name": p.name, "type": p.param_type})
+  }
+  let then_ir: List<Map<Str, Any>> = []
+  let eff = false
+  let next_pos = body_pos
+
+  let is_map_lit = false
+  if body_pos < end_limit && tok_lex(toks, body_pos) == "{" {
+    let n1 = tok_lex(toks, body_pos + 1)
+    let n2 = tok_lex(toks, body_pos + 2)
+    if (n1 == ":" && n2 == "}") || (body_pos + 2 < end_limit && (token_tag(toks[body_pos + 1].kind) == "str" || token_tag(toks[body_pos + 1].kind) == "int") && n2 == ":") {
+      is_map_lit = true
+    }
+  }
+
+  if body_pos < end_limit && tok_lex(toks, body_pos) == "{" && !is_map_lit {
+    let bs = parse_block_stmts(toks, body_pos)?
+    for st in bs.stmts {
+      if st.has_effect {
+        eff = true
+      }
+    }
+    then_ir = stmt_list_to_ir(bs.stmts)
+    next_pos = bs.next
+  } else {
+    let bd = parse_expr_node(toks, body_pos, end_limit)?
+    eff = bd.has_effect
+    then_ir = [{"kind": "return", "expr": bd.expr}]
+    next_pos = bd.next
+  }
+
+  let l_expr: Map<Str, Any> = {"kind": "lambda", "then": then_ir}
+  if len(ir_params) > 0 {
+    l_expr["params"] = ir_params
+  }
+  Result.Ok(ExprStep {
+    expr: l_expr,
+    callee: "",
+    call_args: [],
+    has_effect: eff,
+    next: next_pos,
+  })
+}
+
+fn parse_str_literal_expr(lx: Str, pos: Int) -> Result<ExprStep, Str> {
+  let raw = if len(lx) >= 2 && slice(lx, 0, 1) == "\"" {
     slice(lx, 1, len(lx) - 1)
   } else {
     lx
   }
+  let n = len(raw)
+  let i = 0
+  let buf = ""
+  let parts: List<Map<Str, Any>> = []
+  let has_interp = false
+  let eff = false
+  while i < n {
+    let ch = slice(raw, i, i + 1)
+    if ch == "\\" && i + 1 < n {
+      let nxt = slice(raw, i + 1, i + 2)
+      if nxt == "n" {
+        buf = buf + "\n"
+      } else if nxt == "r" {
+        buf = buf + "\r"
+      } else if nxt == "t" {
+        buf = buf + "\t"
+      } else if nxt == "\"" {
+        buf = buf + "\""
+      } else if nxt == "\\" {
+        buf = buf + "\\"
+      } else if nxt == "$" {
+        buf = buf + "$"
+      } else {
+        buf = buf + nxt
+      }
+      i += 2
+      continue
+    }
+    if ch == "$" && i + 1 < n && slice(raw, i + 1, i + 2) == "{" {
+      has_interp = true
+      if buf != "" {
+        parts = push(parts, {"kind": "lit", "lit_kind": "string", "value": buf})
+        buf = ""
+      }
+      let j = i + 2
+      let depth = 1
+      let in_str = false
+      while j < n && depth > 0 {
+        let sc = slice(raw, j, j + 1)
+        if sc == "\\" && j + 1 < n {
+          j += 2
+          continue
+        }
+        if sc == "\"" {
+          in_str = !in_str
+        } else if !in_str {
+          if sc == "{" {
+            depth += 1
+          } else if sc == "}" {
+            depth -= 1
+            if depth == 0 {
+              break
+            }
+          }
+        }
+        j += 1
+      }
+      if depth != 0 {
+        return Result.Err("unterminated interpolation in string literal")
+      }
+      let inner_src = slice(raw, i + 2, j)
+      let inner_toks = scan_tokens(inner_src)
+      if len(inner_toks) == 0 {
+        return Result.Err("empty string interpolation")
+      }
+      let inner_step = parse_expr_node(inner_toks, 0, len(inner_toks))?
+      if inner_step.has_effect {
+        eff = true
+      }
+      parts = push(parts, {"kind": "call", "name": "str", "args": [inner_step.expr]})
+      i = j + 1
+      continue
+    }
+    buf = buf + ch
+    i += 1
+  }
+  if !has_interp {
+    return Result.Ok(ExprStep {
+      expr: {"kind": "lit", "lit_kind": "string", "value": buf},
+      callee: "",
+      call_args: [],
+      has_effect: false,
+      next: pos + 1,
+    })
+  }
+  if buf != "" {
+    parts = push(parts, {"kind": "lit", "lit_kind": "string", "value": buf})
+  }
+  if len(parts) == 0 {
+    return Result.Ok(ExprStep {
+      expr: {"kind": "lit", "lit_kind": "string", "value": ""},
+      callee: "",
+      call_args: [],
+      has_effect: false,
+      next: pos + 1,
+    })
+  }
+  let acc = parts[0]
+  let k = 1
+  while k < len(parts) {
+    acc = {"kind": "binary", "name": "+", "args": [acc, parts[k]]}
+    k += 1
+  }
+  Result.Ok(ExprStep {
+    expr: acc,
+    callee: "",
+    call_args: [],
+    has_effect: eff,
+    next: pos + 1,
+  })
 }
 
 fn find_block_end(toks: List<Token>, open_pos: Int) -> Result<Int, Str> {
@@ -318,14 +793,18 @@ fn parse_primary_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
       next: pos + 1,
     })
   }
-  if tag == "str" {
+  if tag == "dur" {
+    let ms = parse_duration_ms(lx)?
     return Result.Ok(ExprStep {
-      expr: {"kind": "lit", "lit_kind": "string", "value": unquote_str(lx)},
+      expr: {"kind": "lit", "lit_kind": "duration", "value": ms},
       callee: "",
       call_args: [],
       has_effect: false,
       next: pos + 1,
     })
+  }
+  if tag == "str" {
+    return parse_str_literal_expr(lx, pos)
   }
   if lx == "true" || lx == "false" {
     return Result.Ok(ExprStep {
@@ -337,6 +816,13 @@ fn parse_primary_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
     })
   }
   if lx == "(" {
+    let close_p = find_matching_paren(toks, pos, end_limit)
+    if close_p > pos && close_p + 1 < end_limit && tok_lex(toks, close_p + 1) == "=>" {
+      let lh = try_parse_lambda_header(toks, pos, close_p)
+      if lh.matched {
+        return parse_lambda_body(toks, close_p + 2, end_limit, lh.params)
+      }
+    }
     let inner = parse_expr_node(toks, pos + 1, end_limit)?
     if tok_lex(toks, inner.next) != ")" {
       return Result.Err("expected ')' closing parenthesized expression")
@@ -474,6 +960,14 @@ fn parse_primary_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
       let binds: List<Str> = []
       if pat_tok == "_" {
         cur += 1
+      } else if pat_tok == "-" && cur + 1 < end_limit && token_tag(toks[cur + 1].kind) == "int" {
+        lit_kind = "int"
+        pat = "-" + tok_lex(toks, cur + 1)
+        cur += 2
+      } else if pat_tok == "-" && cur + 1 < end_limit && token_tag(toks[cur + 1].kind) == "float" {
+        lit_kind = "float"
+        pat = "-" + tok_lex(toks, cur + 1)
+        cur += 2
       } else if pat_tag == "int" {
         lit_kind = "int"
         cur += 1
@@ -488,11 +982,21 @@ fn parse_primary_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
         lit_kind = "bool"
         cur += 1
       } else {
+        let segs: List<Str> = [pat_tok]
         cur += 1
-        if tok_lex(toks, cur) == "." {
-          enum_name = pat_tok
-          pat = tok_lex(toks, cur + 1)
+        while cur + 1 < end_limit && tok_lex(toks, cur) == "." {
+          segs = push(segs, tok_lex(toks, cur + 1))
           cur += 2
+        }
+        if len(segs) >= 2 {
+          let ename = segs[0]
+          let si = 1
+          while si < len(segs) - 1 {
+            ename = ename + "." + segs[si]
+            si += 1
+          }
+          enum_name = ename
+          pat = segs[len(segs) - 1]
         }
         if tok_lex(toks, cur) == "(" {
           cur += 1
@@ -568,7 +1072,11 @@ fn parse_primary_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
       next: cur + 1,
     })
   }
-  if tag == "id" || lx == "verify" {
+  if tag == "id" || lx == "verify" || lx == "agent" {
+    if pos + 1 < end_limit && tok_lex(toks, pos + 1) == "=>" {
+      let lp = [CompiledParam { name: lx, param_type: "Any" }]
+      return parse_lambda_body(toks, pos + 2, end_limit, lp)
+    }
     return Result.Ok(ExprStep {
       expr: {"kind": "var", "name": lx},
       callee: "",
@@ -587,6 +1095,8 @@ fn parse_postfix_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
   let call_args = step.call_args
   let eff = step.has_effect
   let cur = step.next
+  let var_chain = if expr["kind"] == "var" { str(expr["name"]) } else { "" }
+  let last_seg = var_chain
   let dotted_name = ""
 
   while cur < end_limit {
@@ -596,12 +1106,16 @@ fn parse_postfix_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
       if field == "" {
         return Result.Err("expected field name after '.'")
       }
-      if expr["kind"] == "var" {
-        let vname = str(expr["name"])
-        dotted_name = vname + "." + field
+      if var_chain != "" {
+        let prev_upper = is_upper_start(last_seg)
+        var_chain = var_chain + "." + field
+        last_seg = field
+        dotted_name = var_chain
         let after_field = tok_lex(toks, cur + 2)
-        if is_upper_start(vname) && after_field != "(" {
-          expr = {"kind": "enum_unit", "name": dotted_name}
+        if prev_upper && after_field != "(" && after_field != "." && after_field != "{" {
+          expr = {"kind": "enum_unit", "name": var_chain}
+          var_chain = ""
+          last_seg = ""
           dotted_name = ""
           call_args = []
           cur += 2
@@ -615,11 +1129,11 @@ fn parse_postfix_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
       cur += 2
       continue
     }
-    if lx == "{" && expr["kind"] == "var" && is_upper_start(str(expr["name"])) {
+    if lx == "{" && var_chain != "" && is_upper_start(last_seg) && (expr["kind"] == "var" || expr["kind"] == "field") {
       let next1 = tok_lex(toks, cur + 1)
       let next2 = tok_lex(toks, cur + 2)
       if next1 == "}" || (cur + 2 < end_limit && token_tag(toks[cur + 1].kind) == "id" && next2 == ":") {
-        let tname = str(expr["name"])
+        let tname = var_chain
         cur += 1
         let fields: List<Map<Str, Any>> = []
         while cur < end_limit && tok_lex(toks, cur) != "}" {
@@ -641,6 +1155,8 @@ fn parse_postfix_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
           return Result.Err("expected '}' closing struct literal " + tname)
         }
         expr = {"kind": "struct", "name": tname, "fields": fields}
+        var_chain = ""
+        last_seg = ""
         dotted_name = ""
         call_args = []
         cur += 1
@@ -654,6 +1170,8 @@ fn parse_postfix_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
       } else if expr["kind"] == "var" {
         cname = str(expr["name"])
       }
+      var_chain = ""
+      last_seg = ""
       dotted_name = ""
       cur += 1
       let args: List<Map<Str, Any>> = []
@@ -674,12 +1192,11 @@ fn parse_postfix_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
       cur += 1
       call_args = args
       if cname == "verify" {
-        eff = true
         expr = {"kind": "verify", "args": args}
         if callee == "" {
           callee = "verify"
         }
-      } else {
+      } else if cname != "" {
         if callee == "" {
           callee = cname
         }
@@ -688,10 +1205,14 @@ fn parse_postfix_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
           eff = true
         }
         expr = {"kind": "call", "name": cname, "args": args}
+      } else {
+        expr = {"kind": "call", "cond": expr, "args": args}
       }
       continue
     }
     if lx == "[" {
+      var_chain = ""
+      last_seg = ""
       dotted_name = ""
       let idx = parse_expr_node(toks, cur + 1, end_limit)?
       if tok_lex(toks, idx.next) != "]" {
@@ -706,6 +1227,8 @@ fn parse_postfix_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<Exp
       continue
     }
     if lx == "?" {
+      var_chain = ""
+      last_seg = ""
       dotted_name = ""
       expr = {"kind": "try", "args": [expr]}
       call_args = []
@@ -945,6 +1468,22 @@ fn parse_or_expr(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprStep
   Result.Ok(ExprStep { expr: expr, callee: callee, call_args: call_args, has_effect: eff, next: cur })
 }
 
+fn flatten_field_chain(e: Map<Str, Any>) -> Str {
+  if e["kind"] == "var" {
+    return str(e["name"])
+  }
+  if e["kind"] == "field" {
+    let args = e["args"]
+    if len(args) > 0 {
+      let prefix = flatten_field_chain(args[0])
+      if prefix != "" {
+        return prefix + "." + str(e["name"])
+      }
+    }
+  }
+  ""
+}
+
 fn parse_expr_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprStep, Str> {
   let left = parse_or_expr(toks, pos, end_limit)?
   let cur = left.next
@@ -961,12 +1500,25 @@ fn parse_expr_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprSt
       for a in right.call_args {
         new_args = push(new_args, a)
       }
+      if cname == "" && has_key(right.expr, "cond") {
+        expr = {"kind": "call", "cond": right.expr["cond"], "args": new_args}
+      } else {
+        expr = {"kind": "call", "name": cname, "args": new_args}
+      }
     } else if right.expr["kind"] == "var" {
       cname = str(right.expr["name"])
+      expr = {"kind": "call", "name": cname, "args": new_args}
+    } else if right.expr["kind"] == "field" {
+      let flat = flatten_field_chain(right.expr)
+      if flat != "" {
+        cname = flat
+        expr = {"kind": "call", "name": cname, "args": new_args}
+      } else {
+        expr = {"kind": "call", "cond": right.expr, "args": new_args}
+      }
     } else {
-      return Result.Err("pipeline rhs must be call or function name")
+      expr = {"kind": "call", "cond": right.expr, "args": new_args}
     }
-    expr = {"kind": "call", "name": cname, "args": new_args}
     callee = cname
     call_args = new_args
     if right.has_effect {
@@ -977,8 +1529,328 @@ fn parse_expr_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ExprSt
   Result.Ok(ExprStep { expr: expr, callee: callee, call_args: call_args, has_effect: eff, next: cur })
 }
 
+fn parse_role_decl(toks: List<Token>, pos: Int) -> Result<RoleStep, Str> {
+  pos += 1
+  let rname = tok_lex(toks, pos)
+  if rname == "" {
+    return Result.Err("expected role name")
+  }
+  pos += 1
+  if tok_lex(toks, pos) != "{" {
+    return Result.Err("expected '{' after role " + rname)
+  }
+  pos += 1
+  let model = ""
+  let fallback: List<Str> = []
+  let free_only = false
+  while pos < len(toks) && tok_lex(toks, pos) != "}" {
+    let field = tok_lex(toks, pos)
+    if field == "model" {
+      pos += 1
+      if tok_lex(toks, pos) == ":" {
+        pos += 1
+      }
+      model = unquote_str(tok_lex(toks, pos))
+      pos += 1
+    } else if field == "fallback" {
+      pos += 1
+      if tok_lex(toks, pos) == ":" {
+        pos += 1
+      }
+      let ls = parse_str_list(toks, pos)?
+      fallback = ls.items
+      pos = ls.next
+    } else if field == "free_only" {
+      pos += 1
+      if tok_lex(toks, pos) == ":" {
+        pos += 1
+      }
+      free_only = tok_lex(toks, pos) == "true"
+      pos += 1
+    } else {
+      pos += 1
+    }
+    if tok_lex(toks, pos) == "," {
+      pos += 1
+    }
+  }
+  if tok_lex(toks, pos) != "}" {
+    return Result.Err("unterminated role declaration " + rname)
+  }
+  Result.Ok(RoleStep {
+    role_decl: CompiledRole {
+      name: rname,
+      model: model,
+      fallback: fallback,
+      free_only: free_only,
+    },
+    next: pos + 1,
+  })
+}
+
+fn parse_agent_decl(toks: List<Token>, pos: Int) -> Result<AgentStep, Str> {
+  pos += 1
+  let aname = tok_lex(toks, pos)
+  if aname == "" {
+    return Result.Err("expected agent name")
+  }
+  pos += 1
+  let rname = ""
+  let caps: List<Str> = []
+  if tok_lex(toks, pos) == "using" {
+    pos += 1
+    let rs = parse_dotted(toks, pos)?
+    let parts = split(rs.path, ".")
+    rname = if len(parts) == 2 && parts[0] == "role" { parts[1] } else { rs.path }
+    pos = rs.next
+  }
+  if tok_lex(toks, pos) == "with" {
+    let ws = parse_with_caps(toks, pos)?
+    caps = ws.caps
+    pos = ws.next
+  }
+  let instructions = ""
+  let memory = true
+  if tok_lex(toks, pos) == "{" {
+    pos += 1
+    while pos < len(toks) && tok_lex(toks, pos) != "}" {
+      let field = tok_lex(toks, pos)
+      if field == "role" {
+        pos += 1
+        if tok_lex(toks, pos) == ":" {
+          pos += 1
+        }
+        let rs = parse_dotted(toks, pos)?
+        let parts = split(rs.path, ".")
+        rname = if len(parts) == 2 && parts[0] == "role" { parts[1] } else { rs.path }
+        pos = rs.next
+      } else if field == "caps" {
+        pos += 1
+        if tok_lex(toks, pos) == ":" {
+          pos += 1
+        }
+        if tok_lex(toks, pos) == "[" {
+          pos += 1
+          while pos < len(toks) && tok_lex(toks, pos) != "]" {
+            let cn = tok_lex(toks, pos)
+            if cn != "" && cn != "," {
+              caps = push(caps, cn)
+            }
+            pos += 1
+          }
+          if tok_lex(toks, pos) == "]" {
+            pos += 1
+          }
+        }
+      } else if field == "instructions" {
+        pos += 1
+        if tok_lex(toks, pos) == ":" {
+          pos += 1
+        }
+        instructions = unquote_str(tok_lex(toks, pos))
+        pos += 1
+      } else if field == "memory" {
+        pos += 1
+        if tok_lex(toks, pos) == ":" {
+          pos += 1
+        }
+        memory = tok_lex(toks, pos) != "false"
+        pos += 1
+      } else {
+        pos += 1
+      }
+      if tok_lex(toks, pos) == "," {
+        pos += 1
+      }
+    }
+    if tok_lex(toks, pos) != "}" {
+      return Result.Err("unterminated agent declaration " + aname)
+    }
+    pos += 1
+  }
+  Result.Ok(AgentStep {
+    agent_decl: CompiledAgent {
+      name: aname,
+      role: rname,
+      caps: caps,
+      instructions: instructions,
+      memory: memory,
+    },
+    next: pos,
+  })
+}
+
+fn parse_budget_block(toks: List<Token>, pos: Int, bname: Str) -> Result<BudgetStep, Str> {
+  if tok_lex(toks, pos) != "{" {
+    return Result.Err("expected '{' opening budget")
+  }
+  pos += 1
+  let calls = 0
+  let nodes = 0
+  let concurrency = 0
+  let cost_usd = 0.0
+  let has_cost = false
+  let wall_ms = 0
+  while pos < len(toks) && tok_lex(toks, pos) != "}" {
+    let field = tok_lex(toks, pos)
+    if field == "," {
+      pos += 1
+      continue
+    }
+    pos += 1
+    if tok_lex(toks, pos) == ":" {
+      pos += 1
+    }
+    let val = tok_lex(toks, pos)
+    if field == "calls" {
+      calls = int(val)
+      pos += 1
+    } else if field == "nodes" {
+      nodes = int(val)
+      pos += 1
+    } else if field == "concurrency" {
+      concurrency = int(val)
+      pos += 1
+    } else if field == "cost" {
+      cost_usd = float(val)
+      has_cost = true
+      pos += 1
+      if tok_lex(toks, pos) == "USD" {
+        pos += 1
+      }
+    } else if field == "wall" {
+      wall_ms = parse_duration_ms(val)?
+      pos += 1
+    } else {
+      pos += 1
+    }
+  }
+  if tok_lex(toks, pos) != "}" {
+    return Result.Err("expected '}' closing budget")
+  }
+  Result.Ok(BudgetStep {
+    budget_decl: CompiledBudget {
+      name: bname,
+      calls: calls,
+      nodes: nodes,
+      concurrency: concurrency,
+      cost_usd: cost_usd,
+      has_cost: has_cost,
+      wall_ms: wall_ms,
+    },
+    next: pos + 1,
+  })
+}
+
+fn budget_to_map(b: CompiledBudget) -> Map<Str, Any> {
+  let out: Map<Str, Any> = {
+    "name": b.name,
+  }
+  if b.calls > 0 {
+    out["calls"] = b.calls
+  }
+  if b.nodes > 0 {
+    out["nodes"] = b.nodes
+  }
+  if b.concurrency > 0 {
+    out["concurrency"] = b.concurrency
+  }
+  if b.has_cost {
+    out["cost_usd"] = b.cost_usd
+    out["has_cost"] = true
+  }
+  if b.wall_ms > 0 {
+    out["wall_ms"] = b.wall_ms
+  }
+  out
+}
+
+fn parse_stmt_modifiers(toks: List<Token>, pos: Int, end_limit: Int) -> Result<ModStep, Str> {
+  let cur = pos
+  let mod: Map<Str, Any> = {:}
+  let has_mod = false
+  let eff = false
+  while cur < end_limit {
+    let lx = tok_lex(toks, cur)
+    if lx == "when" {
+      let ws = parse_expr_node(toks, cur + 1, end_limit)?
+      mod["when"] = ws.expr
+      has_mod = true
+      if ws.has_effect {
+        eff = true
+      }
+      cur = ws.next
+      continue
+    }
+    if lx == "retry" {
+      if cur + 1 >= end_limit {
+        return Result.Err("expected integer count after retry")
+      }
+      mod["retry"] = int(tok_lex(toks, cur + 1))
+      has_mod = true
+      cur += 2
+      continue
+    }
+    if lx == "backoff" {
+      if cur + 1 >= end_limit {
+        return Result.Err("expected duration after backoff")
+      }
+      mod["backoff_ms"] = parse_duration_ms(tok_lex(toks, cur + 1))?
+      has_mod = true
+      cur += 2
+      continue
+    }
+    if lx == "timeout" {
+      if cur + 1 >= end_limit {
+        return Result.Err("expected duration after timeout")
+      }
+      mod["timeout_ms"] = parse_duration_ms(tok_lex(toks, cur + 1))?
+      has_mod = true
+      cur += 2
+      continue
+    }
+    if lx == "on" && cur + 2 < end_limit && tok_lex(toks, cur + 1) == "failure" {
+      let fail_mode = tok_lex(toks, cur + 2)
+      if fail_mode != "stop" && fail_mode != "continue" {
+        return Result.Err("expected stop or continue after on failure")
+      }
+      mod["on_failure"] = fail_mode
+      has_mod = true
+      cur += 3
+      continue
+    }
+    break
+  }
+  Result.Ok(ModStep { mod: mod, has_mod: has_mod, has_effect: eff, next: cur })
+}
+
 fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtStep, Str> {
   let head = tok_lex(toks, pos)
+  if head == "agent" {
+    let ag = parse_agent_decl(toks, pos)?
+    let a = ag.agent_decl
+    let air: Map<Str, Any> = {
+      "name": a.name,
+      "role": a.role,
+      "caps": a.caps,
+      "instructions": a.instructions,
+      "memory": a.memory,
+    }
+    return Result.Ok(StmtStep {
+      stmt: CompiledStmt {
+        kind: "agent_decl",
+        name: a.name,
+        expr_kind: "agent",
+        callee: "",
+        args: [],
+        call_args: [],
+        has_effect: false,
+        mod_when_has_effect: false,
+        ir_stmt: air,
+      },
+      next: ag.next,
+    })
+  }
   if head == "let" {
     let bind_name = tok_lex(toks, pos + 1)
     if bind_name == "" {
@@ -993,6 +1865,11 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
       return Result.Err("expected '=' in let binding " + bind_name)
     }
     let val = parse_expr_node(toks, cur + 1, end_limit)?
+    let ms = parse_stmt_modifiers(toks, val.next, end_limit)?
+    let st_ir: Map<Str, Any> = {"kind": "let", "name": bind_name, "expr": val.expr}
+    if ms.has_mod {
+      st_ir["mod"] = ms.mod
+    }
     return Result.Ok(StmtStep {
       stmt: CompiledStmt {
         kind: "let",
@@ -1001,10 +1878,11 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
         callee: val.callee,
         args: [],
         call_args: val.call_args,
-        has_effect: val.has_effect,
-        ir_stmt: {"kind": "let", "name": bind_name, "expr": val.expr},
+        has_effect: val.has_effect || ms.has_effect,
+        mod_when_has_effect: ms.has_effect,
+        ir_stmt: st_ir,
       },
-      next: val.next,
+      next: ms.next,
     })
   }
 
@@ -1019,6 +1897,7 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
           args: [],
           call_args: [],
           has_effect: false,
+          mod_when_has_effect: false,
           ir_stmt: {"kind": "return"},
         },
         next: pos + 1,
@@ -1034,6 +1913,7 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
         args: [],
         call_args: val.call_args,
         has_effect: val.has_effect,
+        mod_when_has_effect: false,
         ir_stmt: {"kind": "return", "expr": val.expr},
       },
       next: val.next,
@@ -1079,6 +1959,7 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
         args: [],
         call_args: [],
         has_effect: eff,
+        mod_when_has_effect: false,
         ir_stmt: st_ir,
       },
       next: bs.next,
@@ -1103,6 +1984,7 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
         args: [],
         call_args: [],
         has_effect: eff,
+        mod_when_has_effect: false,
         ir_stmt: {"kind": "while", "expr": cond.expr, "body": stmt_list_to_ir(bs.stmts)},
       },
       next: bs.next,
@@ -1119,6 +2001,7 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
         args: [],
         call_args: [],
         has_effect: false,
+        mod_when_has_effect: false,
         ir_stmt: {"kind": head},
       },
       next: pos + 1,
@@ -1147,6 +2030,7 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
         args: [],
         call_args: [],
         has_effect: true,
+        mod_when_has_effect: false,
         ir_stmt: {"kind": "require_approval", "reason": reason, "target": cap_target},
       },
       next: cur,
@@ -1177,6 +2061,7 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
             args: [target, field],
             call_args: [target_var, {"kind": "lit", "lit_kind": "string", "value": field}, assigned],
             has_effect: rhs.has_effect,
+            mod_when_has_effect: false,
             ir_stmt: {"kind": "field_assign", "name": target, "index_name": field, "args": [target_var, assigned]},
           },
           next: rhs.next,
@@ -1205,6 +2090,7 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
               args: [target],
               call_args: [target_var, idx.expr, assigned],
               has_effect: eff,
+              mod_when_has_effect: false,
               ir_stmt: {"kind": "index_assign", "name": target, "args": [target_var, idx.expr, assigned]},
             },
             next: rhs.next,
@@ -1214,7 +2100,6 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
     }
     let aop = next_tok
     if aop == "=" || aop == "+=" || aop == "-=" || aop == "*=" || aop == "/=" {
-      let target = tok_lex(toks, pos)
       let rhs = parse_expr_node(toks, pos + 2, end_limit)?
       let assigned = rhs.expr
       let cargs = rhs.call_args
@@ -1232,6 +2117,7 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
           args: [],
           call_args: cargs,
           has_effect: rhs.has_effect,
+          mod_when_has_effect: false,
           ir_stmt: {"kind": "assign", "name": target, "expr": assigned},
         },
         next: rhs.next,
@@ -1240,6 +2126,11 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
   }
 
   let es = parse_expr_node(toks, pos, end_limit)?
+  let ms = parse_stmt_modifiers(toks, es.next, end_limit)?
+  let st_ir: Map<Str, Any> = {"kind": "expr", "expr": es.expr}
+  if ms.has_mod {
+    st_ir["mod"] = ms.mod
+  }
   Result.Ok(StmtStep {
     stmt: CompiledStmt {
       kind: "expr",
@@ -1248,10 +2139,11 @@ fn parse_stmt_node(toks: List<Token>, pos: Int, end_limit: Int) -> Result<StmtSt
       callee: es.callee,
       args: [],
       call_args: es.call_args,
-      has_effect: es.has_effect,
-      ir_stmt: {"kind": "expr", "expr": es.expr},
+      has_effect: es.has_effect || ms.has_effect,
+      mod_when_has_effect: ms.has_effect,
+      ir_stmt: st_ir,
     },
-    next: es.next,
+    next: ms.next,
   })
 }
 
@@ -1267,7 +2159,7 @@ fn parse_block_stmts(toks: List<Token>, open_pos: Int) -> Result<StmtsStep, Str>
   Result.Ok(StmtsStep { stmts: stmts, next: end_pos + 1 })
 }
 
-fn parse_func_decl(toks: List<Token>, pos: Int, pub_flag: Bool) -> Result<DeclStep, Str> {
+fn parse_func_decl(toks: List<Token>, pos: Int, pub_flag: Bool, spec_flag: Bool) -> Result<DeclStep, Str> {
   let kw = tok_lex(toks, pos)
   let effectful = kw == "fx" || kw == "workflow"
   pos += 1
@@ -1276,6 +2168,21 @@ fn parse_func_decl(toks: List<Token>, pos: Int, pub_flag: Bool) -> Result<DeclSt
     return Result.Err("expected declaration name after " + kw)
   }
   pos += 1
+  let tparams: List<Str> = []
+  if tok_lex(toks, pos) == "<" {
+    pos += 1
+    while pos < len(toks) && tok_lex(toks, pos) != ">" {
+      let tp = tok_lex(toks, pos)
+      if tp != "" && tp != "," {
+        tparams = push(tparams, tp)
+      }
+      pos += 1
+    }
+    if tok_lex(toks, pos) != ">" {
+      return Result.Err("expected '>' closing generic parameters on " + fname)
+    }
+    pos += 1
+  }
   let ps = parse_params(toks, pos)?
   pos = ps.next
 
@@ -1290,19 +2197,67 @@ fn parse_func_decl(toks: List<Token>, pos: Int, pub_flag: Bool) -> Result<DeclSt
   let ws = parse_with_caps(toks, pos)?
   pos = ws.next
 
-  let bs = parse_block_stmts(toks, pos)?
+  let budget_ref = ""
+  let budget_inline: Map<Str, Any> = {:}
+  let has_budget_inline = false
+  if pos < len(toks) && tok_lex(toks, pos) == "within" {
+    pos += 1
+    if tok_lex(toks, pos) == "{" {
+      let bs = parse_budget_block(toks, pos, "inline")?
+      budget_inline = budget_to_map(bs.budget_decl)
+      has_budget_inline = true
+      pos = bs.next
+    } else {
+      budget_ref = tok_lex(toks, pos)
+      pos += 1
+    }
+  }
+
+  let stmts: List<CompiledStmt> = []
+  let agents: List<CompiledAgent> = []
+  let has_body = false
+  if pos < len(toks) && tok_lex(toks, pos) == "{" {
+    has_body = true
+    let bs = parse_block_stmts(toks, pos)?
+    pos = bs.next
+    for st in bs.stmts {
+      if st.kind == "agent_decl" {
+        let caps_any = st.ir_stmt["caps"]
+        let caps_list: List<Str> = []
+        for c in caps_any {
+          caps_list = push(caps_list, str(c))
+        }
+        agents = push(agents, CompiledAgent {
+          name: str(st.ir_stmt["name"]),
+          role: str(st.ir_stmt["role"]),
+          caps: caps_list,
+          instructions: str(st.ir_stmt["instructions"]),
+          memory: st.ir_stmt["memory"] == true,
+        })
+      } else {
+        stmts = push(stmts, st)
+      }
+    }
+  }
   Result.Ok(DeclStep {
     decl: CompiledDecl {
       kind: kw,
       name: fname,
       pub_flag: pub_flag,
       effectful: effectful,
+      speculatable: spec_flag,
+      has_body: has_body,
+      type_params: tparams,
       params: ps.params,
       return_type: ret,
       caps: ws.caps,
-      stmts: bs.stmts,
+      budget_ref: budget_ref,
+      budget_inline: budget_inline,
+      has_budget_inline: has_budget_inline,
+      agents: agents,
+      stmts: stmts,
     },
-    next: bs.next,
+    next: pos,
   })
 }
 
@@ -1310,13 +2265,21 @@ pub fn parse_program(src: Str) -> Result<CompiledProgram, Str> {
   let toks = scan_tokens(src)
   let pos = 0
   let mod_name = "main"
+  let sys_mode = "enforce"
+  let sys_audit = "write_ahead"
+  let rules: List<Map<Str, Any>> = []
   let imports: List<Str> = []
   let caps: List<CompiledCap> = []
+  let roles: List<CompiledRole> = []
+  let agents: List<CompiledAgent> = []
+  let budgets: List<CompiledBudget> = []
   let ir_types: List<Map<Str, Any>> = []
   let ir_enums: List<Map<Str, Any>> = []
   let decls: List<CompiledDecl> = []
+  let tests: List<CompiledTest> = []
 
-  if tok_lex(toks, pos) == "module" {
+  let head_kw = tok_lex(toks, pos)
+  if head_kw == "module" || head_kw == "system" || head_kw == "package" {
     pos += 1
     let ps = parse_dotted(toks, pos)?
     mod_name = ps.path
@@ -1332,6 +2295,39 @@ pub fn parse_program(src: Str) -> Result<CompiledProgram, Str> {
       pos = ps.next
       continue
     }
+    if lx == "mode" {
+      sys_mode = tok_lex(toks, pos + 1)
+      pos += 2
+      continue
+    }
+    if lx == "audit" {
+      sys_audit = tok_lex(toks, pos + 1)
+      pos += 2
+      continue
+    }
+    if lx == "version" {
+      pos += 2
+      continue
+    }
+    if lx == "requires" {
+      pos += 1
+      if tok_lex(toks, pos) == "[" {
+        pos += 1
+        while pos < len(toks) && tok_lex(toks, pos) != "]" {
+          pos += 1
+        }
+        if tok_lex(toks, pos) == "]" {
+          pos += 1
+        }
+      }
+      continue
+    }
+    if lx == "allow" || lx == "ask" || lx == "deny" {
+      let ps = parse_dotted(toks, pos + 1)?
+      rules = push(rules, {"effect": lx, "target": ps.path})
+      pos = ps.next
+      continue
+    }
 
     let pub_flag = false
     if lx == "pub" {
@@ -1340,10 +2336,30 @@ pub fn parse_program(src: Str) -> Result<CompiledProgram, Str> {
       lx = tok_lex(toks, pos)
     }
 
+    let spec_flag = false
+    if lx == "speculatable" {
+      spec_flag = true
+      pos += 1
+      lx = tok_lex(toks, pos)
+    }
+
     if lx == "cap" {
       let cs = parse_cap_decl(toks, pos)?
       caps = push(caps, cs.cap_decl)
       pos = cs.next
+    } else if lx == "role" {
+      let rs = parse_role_decl(toks, pos)?
+      roles = push(roles, rs.role_decl)
+      pos = rs.next
+    } else if lx == "agent" {
+      let ag = parse_agent_decl(toks, pos)?
+      agents = push(agents, ag.agent_decl)
+      pos = ag.next
+    } else if lx == "budget" {
+      let bname = tok_lex(toks, pos + 1)
+      let bs = parse_budget_block(toks, pos + 2, bname)?
+      budgets = push(budgets, bs.budget_decl)
+      pos = bs.next
     } else if lx == "type" {
       let tname = tok_lex(toks, pos + 1)
       pos += 2
@@ -1446,11 +2462,15 @@ pub fn parse_program(src: Str) -> Result<CompiledProgram, Str> {
       ir_enums = push(ir_enums, ed)
       pos = end_p + 1
     } else if lx == "test" {
-      pos += 2
-      let end_p = find_block_end(toks, pos)?
-      pos = end_p + 1
+      let tname = unquote_str(tok_lex(toks, pos + 1))
+      let bs = parse_block_stmts(toks, pos + 2)?
+      tests = push(tests, CompiledTest { name: tname, stmts: bs.stmts })
+      pos = bs.next
     } else if lx == "fn" || lx == "fx" || lx == "workflow" {
-      let ds = parse_func_decl(toks, pos, pub_flag)?
+      if spec_flag && lx != "fx" {
+        return Result.Err("speculatable modifier is only allowed on fx declarations")
+      }
+      let ds = parse_func_decl(toks, pos, pub_flag, spec_flag)?
       decls = push(decls, ds.decl)
       pos = ds.next
     } else {
@@ -1460,12 +2480,28 @@ pub fn parse_program(src: Str) -> Result<CompiledProgram, Str> {
 
   Result.Ok(CompiledProgram {
     module_name: mod_name,
+    system_mode: sys_mode,
+    system_audit: sys_audit,
+    rules: rules,
     imports: imports,
     caps: caps,
+    roles: roles,
+    agents: agents,
+    budgets: budgets,
     ir_types: ir_types,
     ir_enums: ir_enums,
     decls: decls,
+    tests: tests,
   })
+}
+
+fn find_cap_by_name(caps: List<CompiledCap>, name: Str) -> CompiledCap {
+  for c in caps {
+    if c.name == name {
+      return c
+    }
+  }
+  CompiledCap { name: "", effect: "", risk: "", hosts: [], paths: [], commands: [] }
 }
 
 pub fn check_purity(prog: CompiledProgram) -> Result<CompiledProgram, Str> {
@@ -1479,6 +2515,12 @@ pub fn check_purity(prog: CompiledProgram) -> Result<CompiledProgram, Str> {
       if !contains(cap_names, cname) {
         return Result.Err("undeclared capability " + cname + " referenced by " + d.name)
       }
+      if d.speculatable {
+        let matched_c = find_cap_by_name(prog.caps, cname)
+        if matched_c.risk != "" && matched_c.risk != "read" {
+          return Result.Err("speculatable fx " + d.name + " cannot use non-read capability " + cname)
+        }
+      }
     }
     if !d.effectful {
       for st in d.stmts {
@@ -1491,14 +2533,14 @@ pub fn check_purity(prog: CompiledProgram) -> Result<CompiledProgram, Str> {
   Result.Ok(prog)
 }
 
-fn find_cap_for_call(caps: List<CompiledCap>, sym: Str) -> CompiledCap {
+fn find_cap_for_call(caps: List<CompiledCap>, decls: List<CompiledDecl>, sym: Str) -> CompiledCap {
   let parts = split(sym, ".")
   let pref = if len(parts) > 0 { parts[0] } else { "" }
   for c in caps {
     if pref == "io" && starts_with(c.effect, "io.") {
       return c
     }
-    if pref == "fs" && starts_with(c.effect, "fs.") {
+    if (pref == "fs" || pref == "workspace") && (starts_with(c.effect, "fs.") || starts_with(c.effect, "workspace.")) {
       return c
     }
     if pref == "net" && starts_with(c.effect, "net.") {
@@ -1511,17 +2553,521 @@ fn find_cap_for_call(caps: List<CompiledCap>, sym: Str) -> CompiledCap {
       return c
     }
   }
-  CompiledCap { name: "", effect: "", risk: "" }
+  for d in decls {
+    if d.name == sym && len(d.caps) > 0 {
+      return find_cap_by_name(caps, d.caps[0])
+    }
+  }
+  CompiledCap { name: "", effect: "", risk: "", hosts: [], paths: [], commands: [] }
+}
+
+fn is_effectful_call(decls: List<CompiledDecl>, sym: Str) -> Bool {
+  if sym == "" {
+    return false
+  }
+  if sym == "agent.run" {
+    return true
+  }
+  let parts = split(sym, ".")
+  if len(parts) >= 2 && is_effect_prefix(parts[0]) {
+    return true
+  }
+  for d in decls {
+    if d.name == sym && d.effectful {
+      return true
+    }
+  }
+  false
+}
+
+fn is_speculatable_decl(decls: List<CompiledDecl>, sym: Str) -> Bool {
+  for d in decls {
+    if d.name == sym && d.speculatable {
+      return true
+    }
+  }
+  false
+}
+
+fn find_agent_cap(aname: Str, local_agents: List<CompiledAgent>, prog_agents: List<CompiledAgent>) -> Str {
+  for a in local_agents {
+    if a.name == aname && len(a.caps) > 0 {
+      return a.caps[0]
+    }
+  }
+  for a in prog_agents {
+    if a.name == aname && len(a.caps) > 0 {
+      return a.caps[0]
+    }
+  }
+  ""
+}
+
+fn agent_list_to_ir(agents: List<CompiledAgent>) -> List<Map<Str, Any>> {
+  let out: List<Map<Str, Any>> = []
+  for a in agents {
+    let am: Map<Str, Any> = {
+      "name": a.name,
+      "role": a.role,
+      "memory": a.memory,
+    }
+    if len(a.caps) > 0 {
+      am["caps"] = a.caps
+    }
+    if a.instructions != "" {
+      am["instructions"] = a.instructions
+    }
+    out = push(out, am)
+  }
+  out
+}
+
+fn append_unique(xs: List<Str>, val: Str) -> List<Str> {
+  if val != "" && !contains(xs, val) {
+    push(xs, val)
+  } else {
+    xs
+  }
+}
+
+fn merge_unique(dst: List<Str>, src: List<Str>) -> List<Str> {
+  let out = dst
+  for v in src {
+    out = append_unique(out, v)
+  }
+  out
+}
+
+fn replace_char(s: Str, old: Str, rep: Str) -> Str {
+  let parts = split(s, old)
+  if len(parts) <= 1 {
+    return s
+  }
+  let out = parts[0]
+  let i = 1
+  while i < len(parts) {
+    out = out + rep + parts[i]
+    i += 1
+  }
+  out
+}
+
+fn copy_bound_without(bound: Map<Str, Str>, exclude: List<Str>) -> Map<Str, Str> {
+  let out: Map<Str, Str> = {:}
+  for k in keys(bound) {
+    if !contains(exclude, k) {
+      out[k] = bound[k]
+    }
+  }
+  out
+}
+
+fn collect_stmts_future_deps(stmts_list: List<Map<Str, Any>>, bound: Map<Str, Str>, out: List<Str>) -> List<Str> {
+  let cur = out
+  let i = 0
+  let n = len(stmts_list)
+  while i < n {
+    let st: Map<Str, Any> = stmts_list[i]
+    if has_key(st, "expr") {
+      let ex: Map<Str, Any> = st["expr"]
+      cur = collect_expr_future_deps(ex, bound, cur)
+    }
+    if has_key(st, "args") {
+      let args: List<Map<Str, Any>> = st["args"]
+      let ai = 0
+      while ai < len(args) {
+        cur = collect_expr_future_deps(args[ai], bound, cur)
+        ai += 1
+      }
+    }
+    if has_key(st, "body") {
+      let sbody: List<Map<Str, Any>> = st["body"]
+      cur = collect_stmts_future_deps(sbody, bound, cur)
+    }
+    if has_key(st, "mod") {
+      let m: Map<Str, Any> = st["mod"]
+      if has_key(m, "when") {
+        let mw: Map<Str, Any> = m["when"]
+        cur = collect_expr_future_deps(mw, bound, cur)
+      }
+    }
+    i += 1
+  }
+  cur
+}
+
+fn collect_expr_future_deps(e: Map<Str, Any>, bound: Map<Str, Str>, out: List<Str>) -> List<Str> {
+  if !has_key(e, "kind") {
+    return out
+  }
+  let k = str(e["kind"])
+  if k == "var" {
+    let vn = str(e["name"])
+    if has_key(bound, vn) {
+      return append_unique(out, bound[vn])
+    }
+    return out
+  }
+  let cur = out
+  if has_key(e, "cond") {
+    let ce: Map<Str, Any> = e["cond"]
+    cur = collect_expr_future_deps(ce, bound, cur)
+  }
+  if has_key(e, "args") {
+    let args: List<Map<Str, Any>> = e["args"]
+    let i = 0
+    while i < len(args) {
+      cur = collect_expr_future_deps(args[i], bound, cur)
+      i += 1
+    }
+  }
+  if has_key(e, "entries") {
+    let ents: List<Map<Str, Any>> = e["entries"]
+    let i = 0
+    while i < len(ents) {
+      let ent: Map<Str, Any> = ents[i]
+      let ek: Map<Str, Any> = ent["key"]
+      let ev: Map<Str, Any> = ent["value"]
+      cur = collect_expr_future_deps(ek, bound, cur)
+      cur = collect_expr_future_deps(ev, bound, cur)
+      i += 1
+    }
+  }
+  if has_key(e, "fields") {
+    let flds: List<Map<Str, Any>> = e["fields"]
+    let i = 0
+    while i < len(flds) {
+      let fld: Map<Str, Any> = flds[i]
+      let fv: Map<Str, Any> = fld["value"]
+      cur = collect_expr_future_deps(fv, bound, cur)
+      i += 1
+    }
+  }
+  if k == "lambda" {
+    let shadowed: List<Str> = []
+    if has_key(e, "params") {
+      let ps: List<Map<Str, Any>> = e["params"]
+      let pi = 0
+      while pi < len(ps) {
+        let p: Map<Str, Any> = ps[pi]
+        shadowed = push(shadowed, str(p["name"]))
+        pi += 1
+      }
+    }
+    let nb = copy_bound_without(bound, shadowed)
+    if has_key(e, "then") {
+      let lthen: List<Map<Str, Any>> = e["then"]
+      cur = collect_stmts_future_deps(lthen, nb, cur)
+    }
+    return cur
+  }
+  if has_key(e, "then") {
+    let sthen: List<Map<Str, Any>> = e["then"]
+    cur = collect_stmts_future_deps(sthen, bound, cur)
+  }
+  if has_key(e, "else") {
+    let selse: List<Map<Str, Any>> = e["else"]
+    cur = collect_stmts_future_deps(selse, bound, cur)
+  }
+  if has_key(e, "arms") {
+    let arms: List<Map<Str, Any>> = e["arms"]
+    let i = 0
+    while i < len(arms) {
+      let arm: Map<Str, Any> = arms[i]
+      let ab = bound
+      if has_key(arm, "binds") {
+        let bs: List<Any> = arm["binds"]
+        let bnames: List<Str> = []
+        let bi = 0
+        while bi < len(bs) {
+          bnames = push(bnames, str(bs[bi]))
+          bi += 1
+        }
+        ab = copy_bound_without(bound, bnames)
+      }
+      if has_key(arm, "guard") {
+        let ag: Map<Str, Any> = arm["guard"]
+        cur = collect_expr_future_deps(ag, ab, cur)
+      }
+      if has_key(arm, "body") {
+        let abd: Map<Str, Any> = arm["body"]
+        cur = collect_expr_future_deps(abd, ab, cur)
+      }
+      if has_key(arm, "stmts") {
+        let asts: List<Map<Str, Any>> = arm["stmts"]
+        cur = collect_stmts_future_deps(asts, ab, cur)
+      }
+      i += 1
+    }
+  }
+  cur
+}
+
+fn rewrite_stmts_futures(stmts_list: List<Map<Str, Any>>, bound: Map<Str, Str>) -> List<Map<Str, Any>> {
+  let out: List<Map<Str, Any>> = []
+  let i = 0
+  let n = len(stmts_list)
+  while i < n {
+    let st: Map<Str, Any> = stmts_list[i]
+    let nst: Map<Str, Any> = {"kind": st["kind"]}
+    if has_key(st, "name") {
+      nst["name"] = st["name"]
+    }
+    if has_key(st, "index_name") {
+      nst["index_name"] = st["index_name"]
+    }
+    if has_key(st, "reason") {
+      nst["reason"] = st["reason"]
+    }
+    if has_key(st, "target") {
+      nst["target"] = st["target"]
+    }
+    if has_key(st, "expr") {
+      let ex: Map<Str, Any> = st["expr"]
+      nst["expr"] = rewrite_expr_futures(ex, bound)
+    }
+    if has_key(st, "args") {
+      let nargs: List<Any> = []
+      let args: List<Map<Str, Any>> = st["args"]
+      let ai = 0
+      while ai < len(args) {
+        nargs = push(nargs, rewrite_expr_futures(args[ai], bound))
+        ai += 1
+      }
+      nst["args"] = nargs
+    }
+    if has_key(st, "body") {
+      let sbody: List<Map<Str, Any>> = st["body"]
+      nst["body"] = rewrite_stmts_futures(sbody, bound)
+    }
+    if has_key(st, "mod") {
+      let m: Map<Str, Any> = st["mod"]
+      let nm: Map<Str, Any> = {:}
+      for mk in keys(m) {
+        if mk == "when" {
+          let mw: Map<Str, Any> = m["when"]
+          nm["when"] = rewrite_expr_futures(mw, bound)
+        } else {
+          nm[mk] = m[mk]
+        }
+      }
+      nst["mod"] = nm
+    }
+    out = push(out, nst)
+    i += 1
+  }
+  out
+}
+
+fn rewrite_expr_futures(e: Map<Str, Any>, bound: Map<Str, Str>) -> Map<Str, Any> {
+  if !has_key(e, "kind") {
+    return {:}
+  }
+  let k = str(e["kind"])
+  if k == "var" {
+    let vn = str(e["name"])
+    if has_key(bound, vn) {
+      return {"kind": "future", "future": {"node": bound[vn]}}
+    }
+    return {"kind": "var", "name": vn}
+  }
+  let out: Map<Str, Any> = {"kind": k}
+  if has_key(e, "lit_kind") {
+    out["lit_kind"] = e["lit_kind"]
+    out["value"] = e["value"]
+  }
+  if has_key(e, "name") {
+    out["name"] = e["name"]
+  }
+  if has_key(e, "params") {
+    out["params"] = e["params"]
+  }
+  if has_key(e, "cond") {
+    let ce: Map<Str, Any> = e["cond"]
+    out["cond"] = rewrite_expr_futures(ce, bound)
+  }
+  if has_key(e, "args") {
+    let nargs: List<Any> = []
+    let args: List<Map<Str, Any>> = e["args"]
+    let i = 0
+    while i < len(args) {
+      nargs = push(nargs, rewrite_expr_futures(args[i], bound))
+      i += 1
+    }
+    out["args"] = nargs
+  }
+  if has_key(e, "entries") {
+    let nents: List<Map<Str, Any>> = []
+    let ents: List<Map<Str, Any>> = e["entries"]
+    let i = 0
+    while i < len(ents) {
+      let ent: Map<Str, Any> = ents[i]
+      let ek: Map<Str, Any> = ent["key"]
+      let ev: Map<Str, Any> = ent["value"]
+      nents = push(nents, {
+        "key": rewrite_expr_futures(ek, bound),
+        "value": rewrite_expr_futures(ev, bound),
+      })
+      i += 1
+    }
+    out["entries"] = nents
+  }
+  if has_key(e, "fields") {
+    let nflds: List<Map<Str, Any>> = []
+    let flds: List<Map<Str, Any>> = e["fields"]
+    let i = 0
+    while i < len(flds) {
+      let fld: Map<Str, Any> = flds[i]
+      let fv: Map<Str, Any> = fld["value"]
+      nflds = push(nflds, {
+        "name": fld["name"],
+        "value": rewrite_expr_futures(fv, bound),
+      })
+      i += 1
+    }
+    out["fields"] = nflds
+  }
+  if k == "lambda" {
+    let shadowed: List<Str> = []
+    if has_key(e, "params") {
+      let ps: List<Map<Str, Any>> = e["params"]
+      let pi = 0
+      while pi < len(ps) {
+        let p: Map<Str, Any> = ps[pi]
+        shadowed = push(shadowed, str(p["name"]))
+        pi += 1
+      }
+    }
+    let nb = copy_bound_without(bound, shadowed)
+    if has_key(e, "then") {
+      let lthen: List<Map<Str, Any>> = e["then"]
+      out["then"] = rewrite_stmts_futures(lthen, nb)
+    }
+    return out
+  }
+  if has_key(e, "then") {
+    let sthen: List<Map<Str, Any>> = e["then"]
+    out["then"] = rewrite_stmts_futures(sthen, bound)
+  }
+  if has_key(e, "else") {
+    let selse: List<Map<Str, Any>> = e["else"]
+    out["else"] = rewrite_stmts_futures(selse, bound)
+  }
+  if has_key(e, "arms") {
+    let narms: List<Map<Str, Any>> = []
+    let arms: List<Map<Str, Any>> = e["arms"]
+    let i = 0
+    while i < len(arms) {
+      let arm: Map<Str, Any> = arms[i]
+      let ab = bound
+      if has_key(arm, "binds") {
+        let bs: List<Any> = arm["binds"]
+        let bnames: List<Str> = []
+        let bi = 0
+        while bi < len(bs) {
+          bnames = push(bnames, str(bs[bi]))
+          bi += 1
+        }
+        ab = copy_bound_without(bound, bnames)
+      }
+      let na: Map<Str, Any> = {"pattern": arm["pattern"]}
+      if has_key(arm, "enum_name") {
+        na["enum_name"] = arm["enum_name"]
+      }
+      if has_key(arm, "lit_kind") {
+        na["lit_kind"] = arm["lit_kind"]
+      }
+      if has_key(arm, "bind") {
+        na["bind"] = arm["bind"]
+      }
+      if has_key(arm, "binds") {
+        na["binds"] = arm["binds"]
+      }
+      if has_key(arm, "guard") {
+        let ag: Map<Str, Any> = arm["guard"]
+        na["guard"] = rewrite_expr_futures(ag, ab)
+      }
+      if has_key(arm, "body") {
+        let abd: Map<Str, Any> = arm["body"]
+        na["body"] = rewrite_expr_futures(abd, ab)
+      }
+      if has_key(arm, "stmts") {
+        let asts: List<Map<Str, Any>> = arm["stmts"]
+        na["stmts"] = rewrite_stmts_futures(asts, ab)
+      }
+      narms = push(narms, na)
+      i += 1
+    }
+    out["arms"] = narms
+  }
+  out
+}
+
+fn collect_loop_mutations(stmts_list: List<Map<Str, Any>>, out: List<Str>) -> List<Str> {
+  let cur = out
+  let i = 0
+  let n = len(stmts_list)
+  while i < n {
+    let st: Map<Str, Any> = stmts_list[i]
+    let sk = str(st["kind"])
+    if (sk == "assign" || sk == "field_assign" || sk == "index_assign") && has_key(st, "name") {
+      cur = append_unique(cur, str(st["name"]))
+    }
+    if has_key(st, "body") {
+      let sbody: List<Map<Str, Any>> = st["body"]
+      cur = collect_loop_mutations(sbody, cur)
+    }
+    i += 1
+  }
+  cur
 }
 
 pub fn emit_ir(prog: CompiledProgram, src: Str) -> Map<Str, Any> {
   let src_sha = sha256(src)
   let ir_caps: List<Map<Str, Any>> = []
   for c in prog.caps {
-    ir_caps = push(ir_caps, {
+    let cm: Map<Str, Any> = {
       "name": c.name,
       "effect": c.effect,
       "risk": c.risk,
+    }
+    if len(c.hosts) > 0 {
+      cm["hosts"] = c.hosts
+    }
+    if len(c.paths) > 0 {
+      cm["paths"] = c.paths
+    }
+    if len(c.commands) > 0 {
+      cm["commands"] = c.commands
+    }
+    ir_caps = push(ir_caps, cm)
+  }
+
+  let ir_roles: List<Map<Str, Any>> = []
+  for r in prog.roles {
+    let rm: Map<Str, Any> = {
+      "name": r.name,
+      "model": r.model,
+    }
+    if len(r.fallback) > 0 {
+      rm["fallback"] = r.fallback
+    }
+    if r.free_only {
+      rm["free_only"] = true
+    }
+    ir_roles = push(ir_roles, rm)
+  }
+
+  let ir_budgets: List<Map<Str, Any>> = []
+  for b in prog.budgets {
+    ir_budgets = push(ir_budgets, budget_to_map(b))
+  }
+
+  let ir_tests: List<Map<Str, Any>> = []
+  for t in prog.tests {
+    ir_tests = push(ir_tests, {
+      "name": t.name,
+      "body": stmt_list_to_ir(t.stmts),
     })
   }
 
@@ -1538,105 +3084,275 @@ pub fn emit_ir(prog: CompiledProgram, src: Str) -> Map<Str, Any> {
     for p in d.params {
       ir_params = push(ir_params, {"name": p.name, "type": p.param_type})
     }
-    let ir_stmts = stmt_list_to_ir(d.stmts)
-    ir_funcs = push(ir_funcs, {
-      "name": d.name,
-      "module": prog.module_name,
-      "pub": d.pub_flag,
-      "effectful": d.effectful,
-      "params": ir_params,
-      "return_type": d.return_type,
-      "caps": d.caps,
-      "body": ir_stmts,
-    })
+    if d.has_body {
+      let ir_stmts = stmt_list_to_ir(d.stmts)
+      let fm: Map<Str, Any> = {
+        "name": d.name,
+        "module": prog.module_name,
+        "pub": d.pub_flag,
+        "effectful": d.effectful,
+        "params": ir_params,
+        "return_type": d.return_type,
+        "caps": d.caps,
+        "body": ir_stmts,
+      }
+      if d.speculatable {
+        fm["speculatable"] = true
+      }
+      if len(d.type_params) > 0 {
+        fm["type_params"] = d.type_params
+      }
+      ir_funcs = push(ir_funcs, fm)
+    }
 
     if d.kind == "workflow" {
       has_workflow = true
       let nodes: List<Map<Str, Any>> = []
-      let prev_id = ""
+      let bound_nodes: Map<Str, Str> = {:}
+      let used_ids: Map<Str, Bool> = {:}
+      let approval_by_cap: Map<Str, Str> = {:}
+      let effect_barrier = ""
+      let last_id = ""
+      let has_explicit_return = false
       let idx = 0
+
       for st in d.stmts {
-        let nid = "n" + str(idx)
-        let op = if st.kind == "require_approval" {
-          "approval_gate"
-        } else if st.kind == "while" || st.kind == "for" {
-          "loop"
-        } else if st.has_effect {
-          "effect_call"
+        let base_id = if st.kind == "require_approval" && st.callee != "" {
+          "approve_" + replace_char(st.callee, ".", "_")
+        } else if st.name != "" {
+          st.name
+        } else if st.kind == "return" {
+          "return"
         } else if st.callee != "" {
-          "pure_call"
+          replace_char(st.callee, ".", "_")
+        } else if idx == len(d.stmts) - 1 {
+          "step"
         } else {
-          "const"
+          "n" + str(idx)
         }
-        let deps: List<Str> = if prev_id != "" { [prev_id] } else { [] }
-        let matched_cap = find_cap_for_call(prog.caps, st.callee)
+        let nid = base_id
+        if has_key(used_ids, nid) {
+          nid = base_id + "_" + str(idx)
+        }
+        used_ids[nid] = true
+
+        let op = "const"
+        let sym = st.callee
+        let spec_flag = false
+        let matched_cap = find_cap_for_call(prog.caps, prog.decls, st.callee)
+
+        if st.kind == "require_approval" {
+          op = "approval_gate"
+          matched_cap = find_cap_by_name(prog.caps, st.callee)
+        } else if st.kind == "return" {
+          op = "return"
+          has_explicit_return = true
+          if st.expr_kind != "" {
+            sym = "eval"
+          }
+        } else if st.kind == "while" || st.kind == "for" {
+          op = "loop"
+        } else if st.callee == "verify" {
+          op = "verify_taint"
+        } else if st.callee == "agent.run" {
+          op = "agent_run"
+          if len(st.call_args) > 0 && st.call_args[0]["kind"] == "var" {
+            let aname = str(st.call_args[0]["name"])
+            sym = aname
+            let acap = find_agent_cap(aname, d.agents, prog.agents)
+            if acap != "" {
+              matched_cap = find_cap_by_name(prog.caps, acap)
+            }
+          }
+        } else if st.has_effect || is_effectful_call(prog.decls, st.callee) {
+          if is_speculatable_decl(prog.decls, st.callee) || matched_cap.risk == "read" {
+            op = "speculate_read"
+            spec_flag = true
+          } else {
+            op = "effect_call"
+          }
+        } else if st.callee != "" {
+          op = "pure_call"
+        } else if st.expr_kind != "lit" && st.expr_kind != "" {
+          op = "pure_call"
+          sym = "eval"
+        }
+
+        let deps: List<Str> = []
         let inputs: List<Any> = []
         if (st.expr_kind == "call" || st.kind == "field_assign" || st.kind == "index_assign") && st.callee != "" {
           for arg in st.call_args {
-            inputs = push(inputs, arg)
+            deps = collect_expr_future_deps(arg, bound_nodes, deps)
+            inputs = push(inputs, rewrite_expr_futures(arg, bound_nodes))
           }
         } else if has_key(st.ir_stmt, "expr") {
-          inputs = push(inputs, st.ir_stmt["expr"])
+          let ex = st.ir_stmt["expr"]
+          deps = collect_expr_future_deps(ex, bound_nodes, deps)
+          inputs = push(inputs, rewrite_expr_futures(ex, bound_nodes))
+        } else if st.kind == "require_approval" {
+          inputs = push(inputs, {"kind": "lit", "lit_kind": "string", "value": st.ir_stmt["reason"]})
         }
+
+        if op == "effect_call" || op == "approval_gate" || op == "agent_run" || op == "loop" {
+          if effect_barrier != "" {
+            deps = append_unique(deps, effect_barrier)
+          }
+        }
+        if matched_cap.name != "" && has_key(approval_by_cap, matched_cap.name) && op != "approval_gate" {
+          deps = append_unique(deps, approval_by_cap[matched_cap.name])
+        }
+        if op == "return" && effect_barrier != "" {
+          deps = append_unique(deps, effect_barrier)
+        }
+
         let node: Map<Str, Any> = {
           "id": nid,
-          "content_hash": sha256(d.name + ":" + nid + ":" + op + ":" + st.callee),
+          "content_hash": sha256(d.name + ":" + nid + ":" + op + ":" + sym),
           "op": op,
-          "symbol": st.callee,
+          "symbol": sym,
           "capability": matched_cap.name,
           "risk": matched_cap.risk,
           "inputs": inputs,
-          "depends_on": deps,
+        }
+        if spec_flag {
+          node["speculatable"] = true
         }
         if st.name != "" {
           node["bind"] = st.name
         }
-        if op == "loop" {
-          node["loop_init"] = {}
-          node["loop_out"] = []
-          node["body"] = [st.ir_stmt]
+
+        if has_key(st.ir_stmt, "mod") {
+          let m: Map<Str, Any> = st.ir_stmt["mod"]
+          if has_key(m, "when") {
+            let mw: Map<Str, Any> = m["when"]
+            deps = collect_expr_future_deps(mw, bound_nodes, deps)
+            node["when"] = rewrite_expr_futures(mw, bound_nodes)
+          }
+          if has_key(m, "retry") {
+            node["retry"] = m["retry"]
+          }
+          if has_key(m, "backoff_ms") {
+            node["backoff_ms"] = m["backoff_ms"]
+          }
+          if has_key(m, "timeout_ms") {
+            node["timeout_ms"] = m["timeout_ms"]
+          }
+          if has_key(m, "on_failure") {
+            node["on_failure"] = m["on_failure"]
+          }
         }
+
+        if op == "loop" {
+          let raw_body: List<Map<Str, Any>> = st.ir_stmt["body"]
+          deps = collect_stmts_future_deps(raw_body, bound_nodes, deps)
+          let mut_vars = collect_loop_mutations(raw_body, [])
+          let linit: Map<Str, Any> = {:}
+          for mv in mut_vars {
+            if has_key(bound_nodes, mv) {
+              linit[mv] = {"kind": "future", "future": {"node": bound_nodes[mv]}}
+              deps = append_unique(deps, bound_nodes[mv])
+            } else {
+              linit[mv] = {"kind": "var", "name": mv}
+            }
+          }
+          node["loop_init"] = linit
+          node["loop_out"] = mut_vars
+          node["body"] = rewrite_stmts_futures(raw_body, bound_nodes)
+          for mv in mut_vars {
+            bound_nodes[mv] = nid
+          }
+        }
+
+        if len(deps) > 0 {
+          node["depends_on"] = deps
+        }
+
         nodes = push(nodes, node)
-        prev_id = nid
+        if st.name != "" && st.kind != "field_assign" && st.kind != "index_assign" {
+          bound_nodes[st.name] = nid
+        }
+        if st.kind == "field_assign" || st.kind == "index_assign" || st.kind == "assign" {
+          bound_nodes[st.name] = nid
+        }
+        if op == "approval_gate" && st.callee != "" {
+          approval_by_cap[st.callee] = nid
+        }
+        if op == "effect_call" || op == "approval_gate" || op == "agent_run" || op == "loop" || op == "speculate_read" {
+          effect_barrier = nid
+        }
+        last_id = nid
         idx += 1
       }
-      let ret_id = "ret_" + str(idx)
-      let ret_deps: List<Str> = if prev_id != "" { [prev_id] } else { [] }
-      let ret_inputs: List<Any> = if prev_id != "" {
-        [{"kind": "future", "future": {"node": prev_id}}]
-      } else {
-        []
+
+      let result_node = last_id
+      if !has_explicit_return {
+        if last_id == "" || (len(nodes) > 0 && nodes[len(nodes) - 1]["op"] == "effect_call") {
+          let ret_id = "ret_" + str(idx)
+          let ret_deps: List<Str> = []
+          if last_id != "" {
+            ret_deps = append_unique(ret_deps, last_id)
+          }
+          if effect_barrier != "" {
+            ret_deps = append_unique(ret_deps, effect_barrier)
+          }
+          let ret_inputs: List<Any> = if last_id != "" {
+            [{"kind": "future", "future": {"node": last_id}}]
+          } else {
+            []
+          }
+          let ret_node: Map<Str, Any> = {
+            "id": ret_id,
+            "content_hash": sha256(d.name + ":" + ret_id + ":return"),
+            "op": "return",
+            "inputs": ret_inputs,
+          }
+          if len(ret_deps) > 0 {
+            ret_node["depends_on"] = ret_deps
+          }
+          nodes = push(nodes, ret_node)
+          result_node = ret_id
+        }
       }
-      nodes = push(nodes, {
-        "id": ret_id,
-        "content_hash": sha256(d.name + ":" + ret_id + ":return"),
-        "op": "return",
-        "inputs": ret_inputs,
-        "depends_on": ret_deps,
-      })
-      ir_graphs = push(ir_graphs, {
+
+      let gm: Map<Str, Any> = {
         "name": d.name,
         "workflow": true,
         "params": ir_params,
         "return_type": d.return_type,
         "caps": d.caps,
         "nodes": nodes,
-        "result_node": ret_id,
+        "result_node": result_node,
         "review_sha256": sha256(prog.module_name + ":" + d.name + ":" + src_sha),
-      })
+      }
+      if len(d.type_params) > 0 {
+        gm["type_params"] = d.type_params
+      }
+      if d.has_budget_inline {
+        gm["budget"] = d.budget_inline
+      } else if d.budget_ref != "" {
+        for pb in prog.budgets {
+          if pb.name == d.budget_ref {
+            gm["budget"] = budget_to_map(pb)
+          }
+        }
+      }
+      if len(d.agents) > 0 {
+        gm["agents"] = agent_list_to_ir(d.agents)
+      }
+      ir_graphs = push(ir_graphs, gm)
     }
   }
 
   let kind = if has_workflow { "workflow" } else { "program" }
   let review_sha = sha256(prog.module_name + ":" + kind + ":" + src_sha)
 
-  {
+  let root: Map<Str, Any> = {
     "schema": "dyadic.ir/1",
     "module": prog.module_name,
     "artifact_kind": kind,
     "entrypoint": entrypoint,
-    "system_mode": "enforce",
-    "system_audit": "write_ahead",
+    "system_mode": prog.system_mode,
+    "system_audit": prog.system_audit,
     "source_sha256": src_sha,
     "review_sha256": review_sha,
     "capabilities": ir_caps,
@@ -1645,6 +3361,22 @@ pub fn emit_ir(prog: CompiledProgram, src: Str) -> Map<Str, Any> {
     "functions": ir_funcs,
     "graphs": ir_graphs,
   }
+  if len(prog.rules) > 0 {
+    root["rules"] = prog.rules
+  }
+  if len(ir_roles) > 0 {
+    root["roles"] = ir_roles
+  }
+  if len(prog.agents) > 0 {
+    root["agents"] = agent_list_to_ir(prog.agents)
+  }
+  if len(ir_budgets) > 0 {
+    root["budgets"] = ir_budgets
+  }
+  if len(ir_tests) > 0 {
+    root["tests"] = ir_tests
+  }
+  root
 }
 
 pub fn compile_to_ir_json(src: Str) -> Result<Str, Str> {
@@ -1717,4 +3449,27 @@ test "std.compiler lowers structs enums maps ranges membership pipelines for and
   assert(contains(ok_json, "\"name\":\"range\""))
   assert(contains(ok_json, "\"name\":\"contains\""))
   assert(contains(ok_json, "\"name\":\"inc\""))
+}
+
+test "std.compiler lowers Phase 4 lambdas interpolation durations modifiers budgets roles agents and DAG futures" {
+  let src = "module demo.phase4\ncap WebRead {\n  effect net.read\n  hosts [\"dyadic.app\"]\n  risk read\n}\nrole reason {\n  model: \"dyadic/reason-v1\"\n  fallback: [\"dyadic/fast-v1\"]\n  free_only: false\n}\nbudget fast {\n  calls: 8\n  nodes: 16\n  concurrency: 2\n  cost: 0.25 USD\n  wall: 5s\n}\npub fn sig_stub(x: Int) -> Int\npub fn apply<T>(v: T, f: fn(T) -> T) -> T {\n  let id0 = () => v\n  let add2 = (a: Int, b) => a + b\n  let inc1 = y => {\n    let z = y + 1\n    z\n  }\n  f(id0())\n}\npub speculatable fx read_u(u: Str) -> Str with [WebRead] {\n  \"hi \${u}\\n\\\$ok\"\n}\nworkflow main(ok: Bool, u: Str) -> Str with [WebRead] within fast {\n  agent scout using role.reason with [WebRead] {\n    instructions: \"concise\"\n    memory: false\n  }\n  let raw = read_u(u)\n  let verified = verify(raw) when ok\n  let out = agent.run(scout, verified) retry 2 backoff 500ms timeout 2s when ok on failure continue\n  return \"done \${out}\"\n}\ntest \"embedded\" {\n  assert_eq(apply(7, x => x), 7)\n}"
+  let compiled = compile_to_ir_json(src)
+  let ok_json = match compiled {
+    Ok(s) => s,
+    Err(e) => "ERR:" + e,
+  }
+  assert_eq(if starts_with(ok_json, "ERR:") { ok_json } else { "ok" }, "ok")
+  assert_eq(if contains(ok_json, "\"kind\":\"lambda\"") { "ok" } else { "missing lambda" }, "ok")
+  assert_eq(if contains(ok_json, "\"roles\":[") { "ok" } else { "missing roles" }, "ok")
+  assert_eq(if contains(ok_json, "\"budgets\":[") { "ok" } else { "missing budgets" }, "ok")
+  assert_eq(if contains(ok_json, "\"agents\":[") { "ok" } else { "missing agents" }, "ok")
+  assert_eq(if contains(ok_json, "\"op\":\"speculate_read\"") { "ok" } else { "missing speculate_read" }, "ok")
+  assert_eq(if contains(ok_json, "\"op\":\"verify_taint\"") { "ok" } else { "missing verify_taint" }, "ok")
+  assert_eq(if contains(ok_json, "\"op\":\"agent_run\"") { "ok" } else { "missing agent_run" }, "ok")
+  assert_eq(if contains(ok_json, "\"backoff_ms\":500") { "ok" } else { "missing backoff_ms" }, "ok")
+  assert_eq(if contains(ok_json, "\"timeout_ms\":2000") { "ok" } else { "missing timeout_ms" }, "ok")
+  assert_eq(if contains(ok_json, "\"on_failure\":\"continue\"") { "ok" } else { "missing on_failure" }, "ok")
+  assert_eq(if contains(ok_json, "\"future\":{\"node\":\"raw\"}") { "ok" } else { "missing future raw" }, "ok")
+  assert_eq(if contains(ok_json, "\"tests\":[") { "ok" } else { "missing tests" }, "ok")
+  assert_eq(if !contains(ok_json, "sig_stub") { "ok" } else { "unexpected sig_stub" }, "ok")
 }

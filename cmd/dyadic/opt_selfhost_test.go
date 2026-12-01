@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -333,5 +334,227 @@ workflow main() -> Int with [Console] {
 		if strings.TrimSpace(string(out)) != "125" {
 			t.Fatalf("expected node Wasm eval_rich(9) == 125, got %q", strings.TrimSpace(string(out)))
 		}
+	}
+}
+
+func TestSelfHostedCompilerPhase4AndBootstrap(t *testing.T) {
+	tmp := t.TempDir()
+	driverPath := filepath.Join(tmp, "driver.dy")
+	driverSrc := "module demo.bootstrap_driver\nimport std.compiler\n\npub fn compile_target(src: Str) -> Str {\n  match compiler.compile_to_ir_json(src) {\n    Ok(js) => js,\n    Err(e) => \"ERR:\" + e,\n  }\n}\n"
+	if err := os.WriteFile(driverPath, []byte(driverSrc), 0o644); err != nil {
+		t.Fatalf("write driver.dy: %v", err)
+	}
+	_, _, driverMod, err := compileTarget(driverPath)
+	if err != nil {
+		t.Fatalf("compileTarget driver.dy failed: %v", err)
+	}
+	driverBM, err := vm.Compile(driverMod)
+	if err != nil {
+		t.Fatalf("vm.Compile driver failed: %v", err)
+	}
+
+	compileWithStage1 := func(name, src string) *ir.IRModule {
+		t.Helper()
+		resAny, err := vm.Execute(driverBM, "compile_target", []any{src}, 40000000)
+		if err != nil {
+			t.Fatalf("Stage 1 vm.Execute(%s) failed: %v", name, err)
+		}
+		js, ok := resAny.(string)
+		if !ok || strings.HasPrefix(js, "ERR:") {
+			t.Fatalf("Stage 1 compiler error on %s: %v", name, resAny)
+		}
+		t.Logf("Stage 1 compiled %s (%d bytes -> %d IR bytes)", name, len(src), len(js))
+		dycPath := filepath.Join(tmp, filepath.Base(name)+".dyc")
+		if err := os.WriteFile(dycPath, []byte(js), 0o644); err != nil {
+			t.Fatalf("write %s.dyc: %v", name, err)
+		}
+		mod, err := ir.ReadDYC(dycPath)
+		if err != nil {
+			t.Fatalf("ir.ReadDYC(%s) failed: %v\nJSON:\n%s", name, err, js)
+		}
+		if err := interop.ValidateIRSchema(mod); err != nil {
+			t.Fatalf("ValidateIRSchema(%s) failed: %v\nJSON:\n%s", name, err, js)
+		}
+		return mod
+	}
+
+	phase4Sample := `module demo.phase4
+cap WebRead {
+  effect net.read
+  hosts ["dyadic.app"]
+  risk read
+}
+role reason {
+  model: "dyadic/reason-v1"
+  fallback: ["dyadic/fast-v1"]
+  free_only: false
+}
+budget fast {
+  calls: 8
+  nodes: 16
+  concurrency: 2
+  cost: 0.25 USD
+  wall: 5s
+}
+pub fn sig_stub(x: Int) -> Int
+pub fn apply<T>(v: T, f: fn(T) -> T) -> T {
+  let id0 = () => v
+  let add2 = (a: Int, b) => a + b
+  let inc1 = y => {
+    let z = y + 1
+    z
+  }
+  f(id0())
+}
+pub speculatable fx read_u(u: Str) -> Str with [WebRead] {
+  "hi ${u}\n\$ok"
+}
+workflow main(ok: Bool, u: Str) -> Str with [WebRead] within fast {
+  agent scout using role.reason with [WebRead] {
+    instructions: "concise"
+    memory: false
+  }
+  let raw = read_u(u)
+  let verified = verify(raw) when ok
+  let out = agent.run(scout, verified) retry 2 backoff 500ms timeout 2s when ok on failure continue
+  return "done ${out}"
+}
+test "embedded" {
+  assert_eq(apply(7, x => x), 7)
+}`
+	p4Mod := compileWithStage1("demo.phase4", phase4Sample)
+	_ = p4Mod
+
+	builtins := std.BuiltinModules()
+	var selfhostMod, compilerMod *ir.IRModule
+	for _, stdName := range []string{"std.math", "std.collections", "std.text", "std.verify", "std.selfhost", "std.compiler"} {
+		b, ok := builtins[stdName]
+		if !ok {
+			t.Fatalf("missing embedded %s", stdName)
+		}
+		mod := compileWithStage1(stdName, b.Content)
+		if stdName == "std.selfhost" {
+			selfhostMod = mod
+		}
+		if stdName == "std.compiler" {
+			compilerMod = mod
+		}
+	}
+
+	contractsPath := filepath.Join("..", "..", "examples", "research-agent", "contracts.dyt")
+	contractsBytes, err := os.ReadFile(contractsPath)
+	if err != nil {
+		t.Fatalf("read research-agent/contracts.dyt: %v", err)
+	}
+	contractsMod := compileWithStage1("research.contracts", string(contractsBytes))
+	if len(contractsMod.Capabilities) != 5 || len(contractsMod.Roles) != 1 {
+		t.Fatalf("expected 5 caps and 1 role in self-compiled contracts.dyt, got caps=%d roles=%d", len(contractsMod.Capabilities), len(contractsMod.Roles))
+	}
+
+	researchPath := filepath.Join("..", "..", "examples", "research-agent", "main.dyw")
+	researchBytes, err := os.ReadFile(researchPath)
+	if err != nil {
+		t.Fatalf("read research-agent/main.dyw: %v", err)
+	}
+	// Self-contained single-unit compilation combining contracts.dyt declarations + main.dyw body
+	combinedResearch := strings.Replace(string(researchBytes), "import research.contracts\n", string(contractsBytes)+"\n", 1)
+	combinedResearch = strings.Replace(combinedResearch, "module research.contracts\n", "", 1)
+	researchMod := compileWithStage1("research.main", combinedResearch)
+	if len(researchMod.Graphs) != 1 || len(researchMod.Graphs[0].Agents) != 1 {
+		t.Fatalf("expected 1 workflow graph and 1 agent in self-compiled research-agent, got %+v", researchMod.Graphs)
+	}
+
+	// Stage 2 Bootstrap: link Stage 1 self-compiled std.selfhost + std.compiler IR modules,
+	// compile to VM bytecode, and use Stage 2 to compile a workflow program to executable IR!
+	stage2IR := *compilerMod
+	stage2IR.Types = slices.Concat(selfhostMod.Types, compilerMod.Types)
+	stage2IR.Enums = slices.Concat(selfhostMod.Enums, compilerMod.Enums)
+	stage2IR.Functions = slices.Concat(selfhostMod.Functions, compilerMod.Functions)
+	stage2IR.Functions = append(stage2IR.Functions, ir.IRFunction{
+		Name:       "compile_target",
+		Module:     "std.compiler",
+		Pub:        true,
+		Params:     []ir.IRParam{{Name: "src", Type: "Str"}},
+		ReturnType: "Str",
+		Body: []ir.IRStmt{
+			{
+				Kind: "expr",
+				Expr: &ir.IRExpr{
+					Kind: "match",
+					Cond: &ir.IRExpr{
+						Kind: "call",
+						Name: "compile_to_ir_json",
+						Args: []ir.IRExpr{{Kind: "var", Name: "src"}},
+					},
+					Arms: []ir.IRMatchArm{
+						{Pattern: "Ok", Bind: "js", Binds: []string{"js"}, Body: ir.IRExpr{Kind: "var", Name: "js"}},
+						{Pattern: "Err", Bind: "e", Binds: []string{"e"}, Body: ir.IRExpr{Kind: "binary", Name: "+", Args: []ir.IRExpr{{Kind: "lit", LitKind: "string", Value: "ERR:"}, {Kind: "var", Name: "e"}}}},
+					},
+				},
+			},
+		},
+	})
+
+	stage2BM, err := vm.Compile(&stage2IR)
+	if err != nil {
+		t.Fatalf("Stage 2 vm.Compile(selfhost+compiler) failed: %v", err)
+	}
+	sampleSrc := `module demo.stage2
+
+cap Console {
+  effect io.write
+  risk safe
+}
+
+pub fn fib(n: Int) -> Int {
+  let double = x => x * 2
+  if n <= 1 { return double(n) }
+  return fib(n - 1) + fib(n - 2)
+}
+
+workflow main(x: Int) -> Int with [Console] {
+  let v = fib(x)
+  io.println("stage2=${v}")
+  return v
+}
+`
+	stage2Out, err := vm.Execute(stage2BM, "compile_target", []any{sampleSrc}, 50000000)
+	if err != nil {
+		t.Fatalf("Stage 2 vm.Execute(compile_target) failed: %v", err)
+	}
+	stage2JSON, ok := stage2Out.(string)
+	if !ok || strings.HasPrefix(stage2JSON, "ERR:") {
+		t.Fatalf("Stage 2 compiler returned error: %v", stage2Out)
+	}
+	stage2Dyc := filepath.Join(tmp, "stage2_out.dyc")
+	if err := os.WriteFile(stage2Dyc, []byte(stage2JSON), 0o644); err != nil {
+		t.Fatalf("write stage2_out.dyc: %v", err)
+	}
+	outMod, err := ir.ReadDYC(stage2Dyc)
+	if err != nil {
+		t.Fatalf("Stage 2 ir.ReadDYC failed: %v\nJSON:\n%s", err, stage2JSON)
+	}
+	if err := interop.ValidateIRSchema(outMod); err != nil {
+		t.Fatalf("Stage 2 ValidateIRSchema failed: %v", err)
+	}
+	outBM, err := vm.Compile(outMod)
+	if err != nil {
+		t.Fatalf("vm.Compile(Stage 2 output) failed: %v", err)
+	}
+	// fib(0)=0, fib(1)=2, fib(2)=2, fib(3)=4, fib(4)=6, fib(5)=10
+	gotFib, err := vm.Execute(outBM, "fib", []any{int64(5)}, 50000)
+	if err != nil {
+		t.Fatalf("vm.Execute Stage 2 compiled fib(5) failed: %v", err)
+	}
+	if gotFib != int64(10) {
+		t.Fatalf("expected Stage 2 compiled fib(5) == 10, got %#v", gotFib)
+	}
+	var wfOut bytes.Buffer
+	runRes, err := runtime.Run(context.Background(), outMod, "main", map[string]any{"x": int64(5)}, runtime.Options{Stdout: &wfOut})
+	if err != nil {
+		t.Fatalf("runtime.Run Stage 2 compiled workflow failed: %v", err)
+	}
+	if runRes.Output != int64(10) || !strings.Contains(wfOut.String(), "stage2=10") {
+		t.Fatalf("unexpected Stage 2 workflow result=%#v stdout=%q", runRes.Output, wfOut.String())
 	}
 }

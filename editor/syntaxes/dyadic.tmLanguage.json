@@ -24,7 +24,17 @@
       "begin": "\"",
       "end": "\"",
       "patterns": [
-        { "name": "constant.character.escape.dyadic", "match": "\\\\." }
+        { "name": "constant.character.escape.dyadic", "match": "\\\\." },
+        {
+          "name": "meta.embedded.expression.dyadic",
+          "begin": "\\$\\{",
+          "end": "\\}",
+          "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.dyadic" } },
+          "endCaptures": { "0": { "name": "punctuation.section.embedded.end.dyadic" } },
+          "patterns": [
+            { "include": "$self" }
+          ]
+        }
       ]
     },
     "numbers": {
@@ -38,7 +48,7 @@
       "patterns": [
         {
           "name": "keyword.declaration.dyadic",
-          "match": "\\b(module|import|pub|cap|type|enum|role|agent|fn|fx|speculatable|workflow|system|package|budget|version|requires)\\b"
+          "match": "\\b(module|import|pub|cap|type|enum|role|agent|fn|fx|speculatable|workflow|test|system|package|budget|version|requires)\\b"
         },
         {
           "name": "keyword.control.dyadic",
@@ -46,7 +56,7 @@
         },
         {
           "name": "constant.language.dyadic",
-          "match": "\\b(true|false|read|safe|mutate|danger|write_ahead|enforce|USD)\\b"
+          "match": "\\b(true|false|read|safe|mutate|danger|write_ahead|best_effort|enforce|permissive|observe|USD)\\b"
         }
       ]
     },
@@ -54,7 +64,7 @@
       "patterns": [
         {
           "name": "support.type.dyadic",
-          "match": "\\b(Int|Float|Str|Bool|Duration|Cost|Void|Any|List|Tainted)\\b"
+          "match": "\\b(Int|Float|Str|Bool|Duration|Cost|Void|Any|List|Map|Option|Result|Tainted)\\b"
         },
         {
           "name": "entity.name.type.dyadic",
@@ -66,13 +76,17 @@
       "patterns": [
         {
           "name": "support.function.dyadic",
-          "match": "\\b(io|net|fs|memory|agent|shell)\\.[a-z_][a-zA-Z0-9_]*\\b"
+          "match": "\\b(io|net|fs|workspace|memory|agent|shell|core)\\.[a-z_][a-zA-Z0-9_]*\\b"
+        },
+        {
+          "name": "support.function.builtin.dyadic",
+          "match": "\\b(len|push|slice|split|contains|starts_with|has_key|keys|values|merge|map|filter|fold|any|all|range|str|int|float|json_encode|json_decode|json_encode_value|sha256|assert|assert_eq|str_len|to_str|contains_str|console_print)\\b"
         }
       ]
     },
     "operators": {
       "patterns": [
-        { "name": "keyword.operator.dyadic", "match": "\\|>|->|=>|==|!=|<=|>=|&&|\\|\\||\\+=|-=|\\*=|/=|[+\\-*/%<>!=?]" }
+        { "name": "keyword.operator.dyadic", "match": "\\.\\.=|\\.\\.|\\|>|->|=>|==|!=|<=|>=|&&|\\|\\||\\+=|-=|\\*=|/=|[+\\-*/%<>!=?]" }
       ]
     }
   }
