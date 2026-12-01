@@ -146,6 +146,46 @@ func (s *Server) handle(req rpcMessage) (*rpcMessage, []*rpcMessage, bool) {
 			return nil, []*rpcMessage{diag}, false
 		}
 
+	case "textDocument/didSave":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(req.Params, &p) == nil {
+			txt := p.Text
+			if txt == "" {
+				if raw, err := os.ReadFile(uriToPath(p.TextDocument.URI)); err == nil {
+					txt = string(raw)
+				}
+			}
+			if txt != "" {
+				diag := s.updateDocument(p.TextDocument.URI, txt)
+				return nil, []*rpcMessage{diag}, false
+			}
+		}
+
+	case "textDocument/didClose":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		}
+		if json.Unmarshal(req.Params, &p) == nil {
+			delete(s.docs, p.TextDocument.URI)
+			rawClear, _ := json.Marshal(map[string]any{
+				"uri":         p.TextDocument.URI,
+				"diagnostics": []any{},
+			})
+			clear := &rpcMessage{
+				JSONRPC: "2.0",
+				Method:  "textDocument/publishDiagnostics",
+				Params:  json.RawMessage(rawClear),
+			}
+			return nil, []*rpcMessage{clear}, false
+		}
+
 	case "textDocument/documentSymbol":
 		var p struct {
 			TextDocument struct {
@@ -198,12 +238,20 @@ func (s *Server) handle(req rpcMessage) (*rpcMessage, []*rpcMessage, bool) {
 			TextDocument struct {
 				URI string `json:"uri"`
 			} `json:"textDocument"`
+			Position *struct {
+				Line      int `json:"line"`
+				Character int `json:"character"`
+			} `json:"position"`
 		}
 		_ = json.Unmarshal(req.Params, &p)
+		line, char := -1, -1
+		if p.Position != nil {
+			line, char = p.Position.Line, p.Position.Character
+		}
 		return &rpcMessage{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  s.completions(p.TextDocument.URI),
+			Result:  s.completions(p.TextDocument.URI, line, char),
 		}, nil, false
 	}
 
@@ -344,6 +392,16 @@ func (s *Server) definition(uri string, line, char int) any {
 		span = &d.Span
 	} else if d, ok := doc.Program.Enums[word]; ok {
 		span = &d.Span
+	} else if dot := strings.IndexByte(dotted, '.'); dot > 0 {
+		enumName := dotted[:dot]
+		if ed, ok := doc.Program.Enums[enumName]; ok {
+			span = &ed.Span
+		}
+	}
+	if span == nil {
+		if sp, _ := findLocalSymbolForLSP(doc.Module, doc.Program, word, line); sp != nil {
+			span = sp
+		}
 	}
 	if span == nil || span.File == "" {
 		return nil
@@ -355,7 +413,15 @@ func (s *Server) definition(uri string, line, char int) any {
 	}
 }
 
-func (s *Server) completions(uri string) []map[string]any {
+func (s *Server) completions(uri string, line, char int) []map[string]any {
+	doc := s.docs[uri]
+	if doc != nil && line >= 0 && char >= 0 {
+		if recv := receiverBeforeDot(doc.Text, line, char); recv != "" {
+			if dotItems := s.dotCompletions(doc, recv, line); len(dotItems) > 0 {
+				return dotItems
+			}
+		}
+	}
 	items := []map[string]any{
 		{"label": "workflow", "kind": 14},
 		{"label": "fn", "kind": 14},
@@ -414,6 +480,149 @@ func (s *Server) completions(uri string) []map[string]any {
 		}
 	}
 	return items
+}
+
+func receiverBeforeDot(text string, line, char int) string {
+	lines := strings.Split(text, "\n")
+	if line < 0 || line >= len(lines) {
+		return ""
+	}
+	ln := lines[line]
+	if char > len(ln) {
+		char = len(ln)
+	}
+	if char <= 0 {
+		return ""
+	}
+	sub := ln[:char]
+	dotIdx := strings.LastIndexByte(sub, '.')
+	if dotIdx <= 0 {
+		return ""
+	}
+	// Only complete receiver.prefix where prefix is identifier chars.
+	for i := dotIdx + 1; i < len(sub); i++ {
+		c := sub[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return ""
+		}
+	}
+	end := dotIdx
+	start := end
+	for start > 0 {
+		c := sub[start-1]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			break
+		}
+		start--
+	}
+	return sub[start:end]
+}
+
+func (s *Server) dotCompletions(doc *docState, recv string, line int) []map[string]any {
+	if doc.Program == nil {
+		return nil
+	}
+	var items []map[string]any
+	seen := map[string]bool{}
+	add := func(label string, kind int, detail string) {
+		if label == "" || seen[label] {
+			return
+		}
+		seen[label] = true
+		items = append(items, map[string]any{"label": label, "kind": kind, "detail": detail})
+	}
+	if ed, ok := doc.Program.Enums[recv]; ok {
+		for _, v := range ed.Variants {
+			add(v.Name, 20, ed.Name+"."+v.Name)
+		}
+	}
+	for qname, fn := range doc.Program.QualifiedFunctions {
+		dot := strings.LastIndexByte(qname, '.')
+		if dot <= 0 {
+			continue
+		}
+		mod := qname[:dot]
+		fname := qname[dot+1:]
+		if mod == recv || strings.HasSuffix(mod, "."+recv) {
+			add(fname, 3, "fn "+fn.Name+" -> "+fn.ReturnType.Name)
+		}
+	}
+	if _, typStr := findLocalSymbolForLSP(doc.Module, doc.Program, recv, line); typStr != "" {
+		baseType := typStr
+		if idx := strings.IndexByte(baseType, '<'); idx >= 0 {
+			baseType = baseType[:idx]
+		}
+		if td, ok := doc.Program.Types[baseType]; ok {
+			for _, f := range td.Alias.Fields {
+				add(f.Name, 5, td.Name+"."+f.Name+": "+f.Type.Name)
+			}
+		}
+	}
+	return items
+}
+
+func findLocalSymbolForLSP(mf *ast.ModuleFile, prog *types.Program, name string, line int) (*lexer.Span, string) {
+	if mf == nil || name == "" {
+		return nil, ""
+	}
+	targetLine := line + 1
+	var enclosing *ast.FuncDecl
+	for _, decl := range mf.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		if fn.Span.Line <= targetLine && (enclosing == nil || fn.Span.Line > enclosing.Span.Line) {
+			enclosing = fn
+		}
+	}
+	if enclosing == nil {
+		return nil, ""
+	}
+	for i := range enclosing.Params {
+		p := &enclosing.Params[i]
+		if p.Name == name {
+			sp := p.Span
+			if sp.File == "" {
+				sp = enclosing.Span
+			}
+			return &sp, p.Type.Name
+		}
+	}
+	var walk func([]ast.Stmt) (*lexer.Span, string)
+	walk = func(stmts []ast.Stmt) (*lexer.Span, string) {
+		for _, st := range stmts {
+			switch s := st.(type) {
+			case *ast.LetStmt:
+				if s.Name == name && s.Span.Line <= targetLine {
+					tStr := "Any"
+					if s.Type != nil && s.Type.Name != "" {
+						tStr = s.Type.Name
+					} else if prog != nil && s.Value != nil {
+						if inferred, ok := prog.ExprTypes[s.Value]; ok {
+							tStr = inferred.String()
+						}
+					}
+					sp := s.Span
+					return &sp, tStr
+				}
+			case *ast.ForStmt:
+				if s.VarName == name || s.IndexName == name {
+					sp := s.Span
+					return &sp, "Any"
+				}
+				if sp, ts := walk(s.Body); sp != nil {
+					return sp, ts
+				}
+			case *ast.WhileStmt:
+				if sp, ts := walk(s.Body); sp != nil {
+					return sp, ts
+				}
+			}
+		}
+		return nil, ""
+	}
+	return walk(enclosing.Body)
 }
 
 func pathToURI(p string) string {
@@ -480,6 +689,16 @@ func (s *Server) hover(uri string, line, char int) any {
 				ps[i] = p.Name + ": " + p.Type.Name
 			}
 			desc = fmt.Sprintf("```dyadic\n%s %s%s(%s) -> %s\n```", kw, fn.Name, tparams, strings.Join(ps, ", "), fn.ReturnType.Name)
+		} else if td, ok := doc.Program.Types[word]; ok {
+			if len(td.Alias.Fields) > 0 {
+				fs := make([]string, len(td.Alias.Fields))
+				for i, f := range td.Alias.Fields {
+					fs[i] = f.Name + ": " + f.Type.Name
+				}
+				desc = fmt.Sprintf("```dyadic\ntype %s = { %s }\n```", td.Name, strings.Join(fs, ", "))
+			} else {
+				desc = fmt.Sprintf("```dyadic\ntype %s = %s\n```", td.Name, td.Alias.Name)
+			}
 		} else if ed, ok := doc.Program.Enums[word]; ok {
 			vars := make([]string, len(ed.Variants))
 			for i, v := range ed.Variants {
@@ -490,6 +709,18 @@ func (s *Server) hover(uri string, line, char int) any {
 			desc = fmt.Sprintf("```dyadic\nagent %s using %s\n```", ag.Name, ag.Role)
 		} else if r, ok := doc.Program.Roles[word]; ok {
 			desc = fmt.Sprintf("```dyadic\nrole %s (model: %s)\n```", r.Name, r.Model)
+		}
+		if desc == "" {
+			if dot := strings.IndexByte(dotted, '.'); dot > 0 {
+				if ed, ok := doc.Program.Enums[dotted[:dot]]; ok {
+					desc = fmt.Sprintf("```dyadic\n%s (variant of enum %s)\n```", dotted, ed.Name)
+				}
+			}
+		}
+		if desc == "" {
+			if _, typStr := findLocalSymbolForLSP(doc.Module, doc.Program, word, line); typStr != "" {
+				desc = fmt.Sprintf("```dyadic\nlet %s: %s\n```", word, typStr)
+			}
 		}
 	}
 	if desc == "" {

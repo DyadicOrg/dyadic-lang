@@ -247,3 +247,92 @@ func TestLSPDottedNavigationAndCompletions(t *testing.T) {
 		}
 	}
 }
+
+func TestLSPLocalSymbolsTypesDotCompletionAndLifecycle(t *testing.T) {
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "dyadic.toml"), []byte("[package]\nname = \"app\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
+		t.Fatalf("write dyadic.toml: %v", err)
+	}
+	srcPath := filepath.Join(tmp, "point.dy")
+	src := "module app.point\n\ntype Point = {\n  x: Int,\n  y: Int,\n}\n\nfn move() -> Int {\n  let pt = Point { x: 3, y: 4 }\n  pt.x\n}\n"
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write point.dy: %v", err)
+	}
+	uri := pathToURI(srcPath)
+
+	var in bytes.Buffer
+	in.Write(frameMessage(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}}))
+	in.Write(frameMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params":  map[string]any{"textDocument": map[string]any{"uri": uri, "text": src}},
+	}))
+	// Hover on local variable `pt` (line 9, char 3)
+	in.Write(frameMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/hover",
+		"params":  map[string]any{"textDocument": map[string]any{"uri": uri}, "position": map[string]any{"line": 9, "character": 3}},
+	}))
+	// Definition of local variable `pt` -> line 8
+	in.Write(frameMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "textDocument/definition",
+		"params":  map[string]any{"textDocument": map[string]any{"uri": uri}, "position": map[string]any{"line": 9, "character": 3}},
+	}))
+	// Hover on `Point` struct type (line 8, char 12)
+	in.Write(frameMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "textDocument/hover",
+		"params":  map[string]any{"textDocument": map[string]any{"uri": uri}, "position": map[string]any{"line": 8, "character": 12}},
+	}))
+	// Dot-completion right at `pt.` (line 9, char 5)
+	in.Write(frameMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "textDocument/completion",
+		"params":  map[string]any{"textDocument": map[string]any{"uri": uri}, "position": map[string]any{"line": 9, "character": 5}},
+	}))
+	// didClose clears document and emits empty diagnostics
+	in.Write(frameMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didClose",
+		"params":  map[string]any{"textDocument": map[string]any{"uri": uri}},
+	}))
+	in.Write(frameMessage(map[string]any{"jsonrpc": "2.0", "method": "exit"}))
+
+	var out bytes.Buffer
+	srv := NewServer()
+	if err := srv.Serve(&in, &out); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	reader := bufio.NewReader(&out)
+	var frames []string
+	for {
+		raw, err := readFrame(reader)
+		if err != nil {
+			break
+		}
+		frames = append(frames, string(raw))
+	}
+	if len(frames) < 7 {
+		t.Fatalf("expected >= 7 frames, got %d: %v", len(frames), frames)
+	}
+	if !strings.Contains(frames[2], "let pt: Point") {
+		t.Fatalf("expected hover markdown for local var pt: Point, got %s", frames[2])
+	}
+	if !strings.Contains(frames[3], `"line":8`) {
+		t.Fatalf("expected definition line 8 for local var pt, got %s", frames[3])
+	}
+	if !strings.Contains(frames[4], "type Point = { x: Int, y: Int }") {
+		t.Fatalf("expected hover struct fields for Point, got %s", frames[4])
+	}
+	if !strings.Contains(frames[5], `"label":"y"`) || !strings.Contains(frames[5], `"label":"x"`) {
+		t.Fatalf("expected struct field dot completions on pt., got %s", frames[5])
+	}
+	if !strings.Contains(frames[6], `"diagnostics":[]`) {
+		t.Fatalf("expected cleared diagnostics on didClose, got %s", frames[6])
+	}
+}

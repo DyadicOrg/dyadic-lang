@@ -40,25 +40,36 @@ type wasmVariantMeta struct {
 }
 
 type wasmFunc struct {
-	IR            ir.IRFunction
-	Index         uint32
-	TypeIndex     uint32
-	Locals        []wasmLocal
-	LocalSlot     map[string]uint32
-	LocalKind     map[string]string // "i64" | "f64" | "str" | "bool" | "list" | "struct:<T>" | "enum:<E>"
-	StringInterns map[string]internedStr
-	FuncIndex     map[string]uint32
-	FnByName      map[string]ir.IRFunction
-	TypeByName    map[string]ir.IRType
-	EnumByName    map[string]ir.IREnum
-	VariantByQual map[string]wasmVariantMeta
-	StrConcatIdx  uint32
-	StrEqIdx      uint32
-	AllocIdx      uint32
-	IntToStrIdx   uint32
-	ListPushIdx   uint32
-	BlockDepth    int
-	Loops         []wasmLoopFrame
+	IR                 ir.IRFunction
+	Index              uint32
+	TypeIndex          uint32
+	Locals             []wasmLocal
+	LocalSlot          map[string]uint32
+	LocalKind          map[string]string // "i64" | "f64" | "str" | "bool" | "list" | "struct:<T>" | "enum:<E>"
+	StringInterns      map[string]internedStr
+	FuncIndex          map[string]uint32
+	FnByName           map[string]ir.IRFunction
+	TypeByName         map[string]ir.IRType
+	EnumByName         map[string]ir.IREnum
+	VariantByQual      map[string]wasmVariantMeta
+	StrConcatIdx       uint32
+	StrEqIdx           uint32
+	AllocIdx           uint32
+	IntToStrIdx        uint32
+	ListPushIdx        uint32
+	StrContainsIdx     uint32
+	StrStartsWithIdx   uint32
+	StrEndsWithIdx     uint32
+	ListContainsI64Idx uint32
+	ListContainsStrIdx uint32
+	StrSliceIdx        uint32
+	ListSliceIdx       uint32
+	ListSumIdx         uint32
+	ListMinIdx         uint32
+	ListMaxIdx         uint32
+	ListReverseIdx     uint32
+	BlockDepth         int
+	Loops              []wasmLoopFrame
 }
 
 type internedStr struct {
@@ -169,26 +180,48 @@ func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 	allocIdx := uint32(len(fns) + 2)
 	intToStrIdx := uint32(len(fns) + 3)
 	listPushIdx := uint32(len(fns) + 4)
+	strContainsIdx := uint32(len(fns) + 5)
+	strStartsWithIdx := uint32(len(fns) + 6)
+	strEndsWithIdx := uint32(len(fns) + 7)
+	listContainsI64Idx := uint32(len(fns) + 8)
+	listContainsStrIdx := uint32(len(fns) + 9)
+	strSliceIdx := uint32(len(fns) + 10)
+	listSliceIdx := uint32(len(fns) + 11)
+	listSumIdx := uint32(len(fns) + 12)
+	listMinIdx := uint32(len(fns) + 13)
+	listMaxIdx := uint32(len(fns) + 14)
+	listReverseIdx := uint32(len(fns) + 15)
 
 	for i, f := range fns {
 		funcIndex[f.Name] = uint32(i)
 		wf := &wasmFunc{
-			IR:            f,
-			Index:         uint32(i),
-			TypeIndex:     uint32(i),
-			LocalSlot:     make(map[string]uint32),
-			LocalKind:     make(map[string]string),
-			StringInterns: stringPool,
-			FuncIndex:     funcIndex,
-			FnByName:      eligible,
-			TypeByName:    typeByName,
-			EnumByName:    enumByName,
-			VariantByQual: variantByQual,
-			StrConcatIdx:  strConcatIdx,
-			StrEqIdx:      strEqIdx,
-			AllocIdx:      allocIdx,
-			IntToStrIdx:   intToStrIdx,
-			ListPushIdx:   listPushIdx,
+			IR:                 f,
+			Index:              uint32(i),
+			TypeIndex:          uint32(i),
+			LocalSlot:          make(map[string]uint32),
+			LocalKind:          make(map[string]string),
+			StringInterns:      stringPool,
+			FuncIndex:          funcIndex,
+			FnByName:           eligible,
+			TypeByName:         typeByName,
+			EnumByName:         enumByName,
+			VariantByQual:      variantByQual,
+			StrConcatIdx:       strConcatIdx,
+			StrEqIdx:           strEqIdx,
+			AllocIdx:           allocIdx,
+			IntToStrIdx:        intToStrIdx,
+			ListPushIdx:        listPushIdx,
+			StrContainsIdx:     strContainsIdx,
+			StrStartsWithIdx:   strStartsWithIdx,
+			StrEndsWithIdx:     strEndsWithIdx,
+			ListContainsI64Idx: listContainsI64Idx,
+			ListContainsStrIdx: listContainsStrIdx,
+			StrSliceIdx:        strSliceIdx,
+			ListSliceIdx:       listSliceIdx,
+			ListSumIdx:         listSumIdx,
+			ListMinIdx:         listMinIdx,
+			ListMaxIdx:         listMaxIdx,
+			ListReverseIdx:     listReverseIdx,
 		}
 		for _, p := range f.Params {
 			slot := uint32(len(wf.Locals))
@@ -203,15 +236,16 @@ func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 	totalFuncs := len(compiled)
 	helperType2Idx := uint32(len(compiled))
 	helperType1Idx := uint32(len(compiled) + 1)
+	helperType3Idx := uint32(len(compiled) + 2)
 	if needMemory {
-		totalFuncs += 5 // __str_concat, __str_eq, __alloc, __int_to_str, __list_push
+		totalFuncs += 16
 	}
 
 	// 1. Type Section (id = 1)
 	var typeSec bytes.Buffer
 	numTypes := len(compiled)
 	if needMemory {
-		numTypes += 2
+		numTypes += 3
 	}
 	writeULEB128(&typeSec, uint64(numTypes))
 	for _, wf := range compiled {
@@ -238,6 +272,15 @@ func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 		typeSec.WriteByte(wasmTypeI64)
 		typeSec.WriteByte(0x01)
 		typeSec.WriteByte(wasmTypeI64)
+
+		// helperType3Idx: (i64, i64, i64) -> i64
+		typeSec.WriteByte(0x60)
+		writeULEB128(&typeSec, 3)
+		typeSec.WriteByte(wasmTypeI64)
+		typeSec.WriteByte(wasmTypeI64)
+		typeSec.WriteByte(wasmTypeI64)
+		typeSec.WriteByte(0x01)
+		typeSec.WriteByte(wasmTypeI64)
 	}
 
 	// 2. Function Section (id = 3)
@@ -252,6 +295,17 @@ func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 		writeULEB128(&fnSec, uint64(helperType1Idx)) // __alloc
 		writeULEB128(&fnSec, uint64(helperType1Idx)) // __int_to_str
 		writeULEB128(&fnSec, uint64(helperType2Idx)) // __list_push
+		writeULEB128(&fnSec, uint64(helperType2Idx)) // __str_contains
+		writeULEB128(&fnSec, uint64(helperType2Idx)) // __str_starts_with
+		writeULEB128(&fnSec, uint64(helperType2Idx)) // __str_ends_with
+		writeULEB128(&fnSec, uint64(helperType2Idx)) // __list_contains_i64
+		writeULEB128(&fnSec, uint64(helperType2Idx)) // __list_contains_str
+		writeULEB128(&fnSec, uint64(helperType3Idx)) // __str_slice
+		writeULEB128(&fnSec, uint64(helperType3Idx)) // __list_slice
+		writeULEB128(&fnSec, uint64(helperType1Idx)) // __list_sum
+		writeULEB128(&fnSec, uint64(helperType1Idx)) // __list_min
+		writeULEB128(&fnSec, uint64(helperType1Idx)) // __list_max
+		writeULEB128(&fnSec, uint64(helperType1Idx)) // __list_reverse
 	}
 
 	// 3. Memory Section (id = 5) & Global Section (id = 6) if strings enabled
@@ -332,6 +386,23 @@ func Compile(mod *ir.IRModule) ([]byte, []string, error) {
 		pushBytes := emitListPushHelper(allocIdx)
 		writeULEB128(&codeSec, uint64(len(pushBytes)))
 		codeSec.Write(pushBytes)
+
+		for _, helperBytes := range [][]byte{
+			emitStrContainsHelper(),
+			emitStrStartsWithHelper(),
+			emitStrEndsWithHelper(),
+			emitListContainsI64Helper(),
+			emitListContainsStrHelper(strEqIdx),
+			emitStrSliceHelper(),
+			emitListSliceHelper(allocIdx),
+			emitListSumHelper(),
+			emitListExtremumHelper(false),
+			emitListExtremumHelper(true),
+			emitListReverseHelper(allocIdx),
+		} {
+			writeULEB128(&codeSec, uint64(len(helperBytes)))
+			codeSec.Write(helperBytes)
+		}
 	}
 
 	var out bytes.Buffer
@@ -606,7 +677,7 @@ func exprCallsAvailable(e ir.IRExpr, eligible map[string]ir.IRFunction, variants
 			}
 		}
 		switch e.Name {
-		case "len", "int", "float", "str", "push", "range":
+		case "len", "int", "float", "str", "push", "range", "contains", "starts_with", "ends_with", "slice", "sum", "min", "max", "reverse":
 			return true
 		default:
 			if _, ok := eligible[e.Name]; ok {
@@ -687,8 +758,13 @@ func scanExprStringsAndHeap(e ir.IRExpr, intern func(string)) bool {
 			}
 		}
 	case "call":
-		if e.Name == "str" || e.Name == "push" || e.Name == "range" || strings.Contains(e.Name, ".") {
+		switch e.Name {
+		case "str", "push", "range", "contains", "starts_with", "ends_with", "slice", "sum", "min", "max", "reverse":
 			found = true
+		default:
+			if strings.Contains(e.Name, ".") {
+				found = true
+			}
 		}
 		for _, a := range e.Args {
 			if scanExprStringsAndHeap(a, intern) {
@@ -860,14 +936,21 @@ func inferExprKind(wf *wasmFunc, expr ir.IRExpr) string {
 		return "i64"
 	case "call":
 		switch expr.Name {
-		case "len", "int":
+		case "len", "int", "sum", "min", "max":
 			return "i64"
+		case "contains", "starts_with", "ends_with":
+			return "bool"
 		case "float":
 			return "f64"
 		case "str":
 			return "str"
-		case "push", "range":
+		case "push", "range", "reverse":
 			return "list"
+		case "slice":
+			if len(expr.Args) > 0 {
+				return inferExprKind(wf, expr.Args[0])
+			}
+			return "str"
 		default:
 			if dot := strings.IndexByte(expr.Name, '.'); dot > 0 {
 				if _, ok := wf.VariantByQual[expr.Name]; ok {
@@ -2097,6 +2180,110 @@ func emitExpr(code *bytes.Buffer, wf *wasmFunc, expr ir.IRExpr) error {
 			if inferExprKind(wf, expr.Args[0]) == "f64" {
 				code.WriteByte(0xB0) // i64.trunc_f64_s
 			}
+			return nil
+		case "contains":
+			if len(expr.Args) < 2 {
+				return fmt.Errorf("wasm contains expects 2 arguments")
+			}
+			ak0 := inferExprKind(wf, expr.Args[0])
+			ak1 := inferExprKind(wf, expr.Args[1])
+			if err := emitExpr(code, wf, expr.Args[0]); err != nil {
+				return err
+			}
+			if err := emitExpr(code, wf, expr.Args[1]); err != nil {
+				return err
+			}
+			code.WriteByte(0x10)
+			if ak0 == "str" {
+				writeULEB128(code, uint64(wf.StrContainsIdx))
+			} else if ak1 == "str" {
+				writeULEB128(code, uint64(wf.ListContainsStrIdx))
+			} else {
+				writeULEB128(code, uint64(wf.ListContainsI64Idx))
+			}
+			return nil
+		case "starts_with":
+			if len(expr.Args) < 2 {
+				return fmt.Errorf("wasm starts_with expects 2 arguments")
+			}
+			if err := emitExpr(code, wf, expr.Args[0]); err != nil {
+				return err
+			}
+			if err := emitExpr(code, wf, expr.Args[1]); err != nil {
+				return err
+			}
+			code.WriteByte(0x10)
+			writeULEB128(code, uint64(wf.StrStartsWithIdx))
+			return nil
+		case "ends_with":
+			if len(expr.Args) < 2 {
+				return fmt.Errorf("wasm ends_with expects 2 arguments")
+			}
+			if err := emitExpr(code, wf, expr.Args[0]); err != nil {
+				return err
+			}
+			if err := emitExpr(code, wf, expr.Args[1]); err != nil {
+				return err
+			}
+			code.WriteByte(0x10)
+			writeULEB128(code, uint64(wf.StrEndsWithIdx))
+			return nil
+		case "slice":
+			if len(expr.Args) < 3 {
+				return fmt.Errorf("wasm slice expects 3 arguments")
+			}
+			ak0 := inferExprKind(wf, expr.Args[0])
+			for _, a := range expr.Args[:3] {
+				if err := emitExpr(code, wf, a); err != nil {
+					return err
+				}
+			}
+			code.WriteByte(0x10)
+			if ak0 == "list" {
+				writeULEB128(code, uint64(wf.ListSliceIdx))
+			} else {
+				writeULEB128(code, uint64(wf.StrSliceIdx))
+			}
+			return nil
+		case "sum":
+			if len(expr.Args) != 1 {
+				return fmt.Errorf("wasm sum expects 1 argument")
+			}
+			if err := emitExpr(code, wf, expr.Args[0]); err != nil {
+				return err
+			}
+			code.WriteByte(0x10)
+			writeULEB128(code, uint64(wf.ListSumIdx))
+			return nil
+		case "min":
+			if len(expr.Args) != 1 {
+				return fmt.Errorf("wasm min expects 1 argument")
+			}
+			if err := emitExpr(code, wf, expr.Args[0]); err != nil {
+				return err
+			}
+			code.WriteByte(0x10)
+			writeULEB128(code, uint64(wf.ListMinIdx))
+			return nil
+		case "max":
+			if len(expr.Args) != 1 {
+				return fmt.Errorf("wasm max expects 1 argument")
+			}
+			if err := emitExpr(code, wf, expr.Args[0]); err != nil {
+				return err
+			}
+			code.WriteByte(0x10)
+			writeULEB128(code, uint64(wf.ListMaxIdx))
+			return nil
+		case "reverse":
+			if len(expr.Args) != 1 {
+				return fmt.Errorf("wasm reverse expects 1 argument")
+			}
+			if err := emitExpr(code, wf, expr.Args[0]); err != nil {
+				return err
+			}
+			code.WriteByte(0x10)
+			writeULEB128(code, uint64(wf.ListReverseIdx))
 			return nil
 		}
 

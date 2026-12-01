@@ -262,9 +262,20 @@ func (s *replSession) runEval(mod *ir.IRModule) (*runtime.ExecutionResult, error
 }
 
 func (s *replSession) buildSession(evalExpr string) (*types.Program, *ir.IRModule, *ast.FuncDecl, error) {
-	capNames, effectFuncs := s.collectDeclaredCapsAndEffects()
-	needEffect := astNeedsWorkflow(s.stmts, evalExpr, effectFuncs)
+	capNames := s.collectDeclaredCaps()
+	prog, mod, evalFn, err := s.compileSession(evalExpr, false, nil)
+	if err == nil {
+		return prog, mod, evalFn, nil
+	}
+	// If pure compilation failed due to effectful calls or workflow-only forms, retry as workflow.
+	wfProg, wfMod, wfFn, wfErr := s.compileSession(evalExpr, true, capNames)
+	if wfErr == nil {
+		return wfProg, wfMod, wfFn, nil
+	}
+	return prog, mod, evalFn, wfErr
+}
 
+func (s *replSession) compileSession(evalExpr string, asWorkflow bool, capNames []string) (*types.Program, *ir.IRModule, *ast.FuncDecl, error) {
 	var src strings.Builder
 	src.WriteString("module repl.session\n\n")
 	for _, imp := range s.imports {
@@ -278,7 +289,7 @@ func (s *replSession) buildSession(evalExpr string) (*types.Program, *ir.IRModul
 
 	hasEvalFn := evalExpr != "" || len(s.stmts) > 0
 	if hasEvalFn {
-		if needEffect {
+		if asWorkflow {
 			if len(capNames) > 0 {
 				src.WriteString(fmt.Sprintf("workflow __repl_eval() -> Any with [%s] {\n", strings.Join(capNames, ", ")))
 			} else {
@@ -328,11 +339,10 @@ func (s *replSession) buildSession(evalExpr string) (*types.Program, *ir.IRModul
 	return prog, mod, evalFn, nil
 }
 
-func (s *replSession) collectDeclaredCapsAndEffects() ([]string, map[string]bool) {
-	effectFuncs := make(map[string]bool)
+func (s *replSession) collectDeclaredCaps() []string {
 	capSet := make(map[string]bool)
 	if len(s.decls) == 0 {
-		return nil, effectFuncs
+		return nil
 	}
 	var src strings.Builder
 	src.WriteString("module repl.decls\n\n")
@@ -342,16 +352,11 @@ func (s *replSession) collectDeclaredCapsAndEffects() ([]string, map[string]bool
 	}
 	mf, err := parser.ParseFile("repl_decls.dy", project.KindSource, src.String())
 	if err != nil || mf == nil {
-		return nil, effectFuncs
+		return nil
 	}
 	for _, decl := range mf.Decls {
-		switch d := decl.(type) {
-		case *ast.CapDecl:
+		if d, ok := decl.(*ast.CapDecl); ok {
 			capSet[d.Name] = true
-		case *ast.FuncDecl:
-			if d.Effectful || d.Workflow {
-				effectFuncs[d.Name] = true
-			}
 		}
 	}
 	caps := make([]string, 0, len(capSet))
@@ -359,7 +364,7 @@ func (s *replSession) collectDeclaredCapsAndEffects() ([]string, map[string]bool
 		caps = append(caps, c)
 	}
 	sort.Strings(caps)
-	return caps, effectFuncs
+	return caps
 }
 
 func appendImportedStd(files []*ast.ModuleFile) []*ast.ModuleFile {
@@ -437,157 +442,27 @@ func detectBindingStmt(s string) (string, bool) {
 	case *ast.AssignStmt:
 		return st.Name, st.Name != ""
 	case *ast.IndexAssignStmt:
-		if id, ok := st.Target.(*ast.IdentExpr); ok {
-			return id.Name, id.Name != ""
-		}
-		return "", false
+		name := targetRootIdent(st.Target)
+		return name, name != ""
+	case *ast.FieldAssignStmt:
+		name := targetRootIdent(st.Target)
+		return name, name != ""
 	default:
 		return "", false
 	}
 }
 
-func astNeedsWorkflow(stmts []string, evalExpr string, effectFuncs map[string]bool) bool {
-	var body strings.Builder
-	body.WriteString("module repl.probe\nworkflow __probe() -> Any {\n")
-	for _, st := range stmts {
-		body.WriteString("  ")
-		body.WriteString(st)
-		body.WriteByte('\n')
-	}
-	if evalExpr != "" {
-		body.WriteString("  ")
-		body.WriteString(evalExpr)
-		body.WriteByte('\n')
-	}
-	body.WriteString("}\n")
-	mf, err := parser.ParseFile("repl_probe.dy", project.KindSource, body.String())
-	if err != nil || mf == nil || len(mf.Decls) != 1 {
-		return false
-	}
-	fn, ok := mf.Decls[0].(*ast.FuncDecl)
-	if !ok {
-		return false
-	}
-	return stmtsContainWorkflowEffect(fn.Body, effectFuncs)
-}
-
-func stmtsContainWorkflowEffect(stmts []ast.Stmt, effectFuncs map[string]bool) bool {
-	for _, raw := range stmts {
-		switch st := raw.(type) {
-		case *ast.RequireApprovalStmt:
-			return true
-		case *ast.LetStmt:
-			if exprContainsWorkflowEffect(st.Value, effectFuncs) {
-				return true
-			}
-		case *ast.AssignStmt:
-			if exprContainsWorkflowEffect(st.Value, effectFuncs) {
-				return true
-			}
-		case *ast.IndexAssignStmt:
-			if exprContainsWorkflowEffect(st.Target, effectFuncs) ||
-				exprContainsWorkflowEffect(st.Index, effectFuncs) ||
-				exprContainsWorkflowEffect(st.Value, effectFuncs) {
-				return true
-			}
-		case *ast.ForStmt:
-			if exprContainsWorkflowEffect(st.Iterable, effectFuncs) || stmtsContainWorkflowEffect(st.Body, effectFuncs) {
-				return true
-			}
-		case *ast.WhileStmt:
-			if exprContainsWorkflowEffect(st.Cond, effectFuncs) || stmtsContainWorkflowEffect(st.Body, effectFuncs) {
-				return true
-			}
-		case *ast.ReturnStmt:
-			if exprContainsWorkflowEffect(st.Value, effectFuncs) {
-				return true
-			}
-		case *ast.ExprStmt:
-			if exprContainsWorkflowEffect(st.Expr, effectFuncs) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func exprContainsWorkflowEffect(raw ast.Expr, effectFuncs map[string]bool) bool {
-	if raw == nil {
-		return false
-	}
-	switch e := raw.(type) {
-	case *ast.VerifyExpr:
-		return true
-	case *ast.CallExpr:
-		if id, ok := e.Callee.(*ast.IdentExpr); ok {
-			if effectFuncs[id.Name] {
-				return true
-			}
-		} else if fe, ok := e.Callee.(*ast.FieldExpr); ok {
-			if recv, ok := fe.Target.(*ast.IdentExpr); ok {
-				switch recv.Name {
-				case "io", "fs", "workspace", "net", "memory", "shell":
-					return true
-				case "agent":
-					if fe.Field == "run" {
-						return true
-					}
-				}
-			}
-		}
-		if exprContainsWorkflowEffect(e.Callee, effectFuncs) {
-			return true
-		}
-		for _, a := range e.Args {
-			if exprContainsWorkflowEffect(a, effectFuncs) {
-				return true
-			}
-		}
-	case *ast.ListExpr:
-		for _, it := range e.Items {
-			if exprContainsWorkflowEffect(it, effectFuncs) {
-				return true
-			}
-		}
-	case *ast.MapExpr:
-		for _, ent := range e.Entries {
-			if exprContainsWorkflowEffect(ent.Key, effectFuncs) || exprContainsWorkflowEffect(ent.Value, effectFuncs) {
-				return true
-			}
-		}
-	case *ast.StructExpr:
-		for _, f := range e.Fields {
-			if exprContainsWorkflowEffect(f.Value, effectFuncs) {
-				return true
-			}
-		}
-	case *ast.LambdaExpr:
-		return stmtsContainWorkflowEffect(e.Body, effectFuncs)
-	case *ast.UnaryExpr:
-		return exprContainsWorkflowEffect(e.Expr, effectFuncs)
-	case *ast.BinaryExpr:
-		return exprContainsWorkflowEffect(e.Left, effectFuncs) || exprContainsWorkflowEffect(e.Right, effectFuncs)
+func targetRootIdent(e ast.Expr) string {
+	switch t := e.(type) {
+	case *ast.IdentExpr:
+		return t.Name
 	case *ast.FieldExpr:
-		return exprContainsWorkflowEffect(e.Target, effectFuncs)
+		return targetRootIdent(t.Target)
 	case *ast.IndexExpr:
-		return exprContainsWorkflowEffect(e.Target, effectFuncs) || exprContainsWorkflowEffect(e.Index, effectFuncs)
-	case *ast.TryExpr:
-		return exprContainsWorkflowEffect(e.Target, effectFuncs)
-	case *ast.IfExpr:
-		return exprContainsWorkflowEffect(e.Cond, effectFuncs) ||
-			stmtsContainWorkflowEffect(e.Then, effectFuncs) ||
-			stmtsContainWorkflowEffect(e.Else, effectFuncs)
-	case *ast.MatchExpr:
-		if exprContainsWorkflowEffect(e.Subject, effectFuncs) {
-			return true
-		}
-		for _, arm := range e.Arms {
-			if exprContainsWorkflowEffect(arm.Body, effectFuncs) || stmtsContainWorkflowEffect(arm.Stmts, effectFuncs) {
-				return true
-			}
-		}
+		return targetRootIdent(t.Target)
+	default:
+		return ""
 	}
-	return false
 }
 
 func delimiterDepth(s string) int {

@@ -473,3 +473,92 @@ pub fn eval_try_and_match(a: Int, b: Int) -> Int {
 		}
 	}
 }
+
+func TestWasmBuiltinsMembershipSliceAndTwoVarFor(t *testing.T) {
+	nodeExe, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+
+	src := `module demo.wasm_builtins
+
+pub fn check_in_and_strs() -> Str {
+  let xs = [1, 20, 7]
+  let b_false = 2 in xs
+  let b_true = 20 in xs
+  let words = ["alpha", "beta", "gamma"]
+  let has_beta = "beta" in words
+  let sub_ok = "ll" in "hello"
+  let sw = starts_with("dyadic.ir", "dyadic")
+  let ew = ends_with("dyadic.ir", ".ir")
+  let sub = slice("dyadic-lang", 0, 6)
+  "${b_false},${b_true},${has_beta},${sub_ok},${sw},${ew},${sub}"
+}
+
+pub fn check_lists_and_for() -> Int {
+  let nums = 1..=5
+  let sub = slice(nums, 1, 4) // [2, 3, 4]
+  let rev = reverse(sub)      // [4, 3, 2]
+  let idx_weighted = 0
+  for i, v in rev {
+    idx_weighted += (i + 1) * v
+  }
+  // idx_weighted = 1*4 + 2*3 + 3*2 = 16
+  // sum(nums)=15, min(rev)=2, max(nums)=5 -> 16*100 + 15 + 2 + 5 = 1622
+  idx_weighted * 100 + sum(nums) + min(rev) + max(nums)
+}
+`
+	mf, err := parser.ParseFile("builtins.dy", project.KindSource, src)
+	if err != nil {
+		t.Fatalf("ParseFile failed: %v", err)
+	}
+	ws := &project.Workspace{
+		Files: []project.SourceFile{{RelPath: "builtins.dy", Kind: project.KindSource, Content: src}},
+	}
+	prog, err := types.Check(ws, []*ast.ModuleFile{mf})
+	if err != nil {
+		t.Fatalf("types.Check failed: %v", err)
+	}
+	mod, err := ir.Compile(prog)
+	if err != nil {
+		t.Fatalf("ir.Compile failed: %v", err)
+	}
+	wasmBytes, _, err := Compile(mod)
+	if err != nil {
+		t.Fatalf("wasm.Compile failed: %v", err)
+	}
+	wasmPath := filepath.Join(t.TempDir(), "builtins.wasm")
+	if err := os.WriteFile(wasmPath, wasmBytes, 0o644); err != nil {
+		t.Fatalf("write wasm: %v", err)
+	}
+
+	script := `const fs = require('fs');
+const bytes = fs.readFileSync(process.argv[1]);
+(async () => {
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const ex = instance.exports;
+  function readStr(packed) {
+    const off = Number(BigInt.asUintN(32, packed >> 32n));
+    const len = Number(BigInt.asUintN(32, packed));
+    const mem = new Uint8Array(ex.memory.buffer, off, len);
+    return Buffer.from(mem).toString('utf8');
+  }
+  console.log(JSON.stringify({
+    strRes: readStr(ex.check_in_and_strs()),
+    listRes: ex.check_lists_and_for().toString(),
+  }));
+})();`
+	out, err := exec.Command(nodeExe, "-e", script, wasmPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node wasm builtins run failed: %v\n%s", err, string(out))
+	}
+	got := string(out)
+	for _, want := range []string{
+		`"strRes":"false,true,true,true,true,true,dyadic"`,
+		`"listRes":"1622"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %s in wasm output, got: %s", want, got)
+		}
+	}
+}
