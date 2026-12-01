@@ -139,3 +139,76 @@ workflow tight() -> Void with [Console] within { calls: 4, nodes: 1, concurrency
 		t.Fatalf("expected budget limit error, got %v", err)
 	}
 }
+
+func TestCompileCanonicalLoopNodeIndexSetAndDYCRoundTrip(t *testing.T) {
+	src := `module demo.irloop
+
+cap Shell {
+  effect shell.exec
+  commands ["go version"]
+  risk mutate
+}
+
+fn bump_map(m: Map<Str, Int>) -> Int {
+  m["score"] = 99
+  m["score"]
+}
+
+workflow accumulate() -> Int with [Shell] {
+  let total = 0
+  let i = 0
+  while i < 4 {
+    i += 1
+    if i == 2 {
+      continue
+    }
+    total += i
+  }
+  return total
+}
+`
+	mod := compileSample(t, src)
+	if len(mod.Capabilities) != 1 || len(mod.Capabilities[0].Commands) != 1 || mod.Capabilities[0].Commands[0] != "go version" {
+		t.Fatalf("expected IRCap.Commands preserved, got %+v", mod.Capabilities)
+	}
+	if len(mod.Graphs) != 1 {
+		t.Fatalf("expected 1 workflow graph, got %d", len(mod.Graphs))
+	}
+	g := mod.Graphs[0]
+	var sawLoop bool
+	var sawFutureRet bool
+	for _, n := range g.Nodes {
+		if n.Op == "loop" {
+			sawLoop = true
+			if len(n.LoopInit) == 0 || len(n.LoopOut) == 0 || len(n.Body) == 0 {
+				t.Fatalf("expected canonical loop node fields populated: %+v", n)
+			}
+		}
+		if n.Op == "return" && len(n.Inputs) == 1 && n.Inputs[0].Kind == "future" && n.Inputs[0].Future != nil {
+			if n.Inputs[0].Future.Field == "total" {
+				sawFutureRet = true
+			}
+		}
+	}
+	if !sawLoop || !sawFutureRet {
+		t.Fatalf("expected loop node (%v) and downstream FutureRef.Field (%v), nodes=%+v", sawLoop, sawFutureRet, g.Nodes)
+	}
+
+	dycPath := filepath.Join(t.TempDir(), "loop.dyc")
+	if err := WriteDYC(dycPath, mod); err != nil {
+		t.Fatalf("WriteDYC: %v", err)
+	}
+	reloaded, err := ReadDYC(dycPath)
+	if err != nil {
+		t.Fatalf("ReadDYC: %v", err)
+	}
+	for _, n := range reloaded.Graphs[0].Nodes {
+		if n.Op == "loop" {
+			if v, ok := n.LoopInit["i"]; ok && v.Kind == "lit" {
+				if _, isInt64 := v.Value.(int64); !isInt64 {
+					t.Fatalf("expected LoopInit int literal normalized to int64 on ReadDYC, got %T", v.Value)
+				}
+			}
+		}
+	}
+}

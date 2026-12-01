@@ -10,6 +10,9 @@ type TypeRef struct {
 	Name   string     `json:"name"`
 	Args   []TypeRef  `json:"args,omitempty"`
 	Fields []Field    `json:"fields,omitempty"`
+	Params []TypeRef  `json:"params,omitempty"`
+	Return *TypeRef   `json:"return,omitempty"`
+	IsFunc bool       `json:"is_func,omitempty"`
 	Span   lexer.Span `json:"span"`
 }
 
@@ -110,13 +113,14 @@ func (d *EnumDecl) declNode()           {}
 func (d *EnumDecl) GetSpan() lexer.Span { return d.Span }
 
 type CapDecl struct {
-	Pub    bool       `json:"pub"`
-	Name   string     `json:"name"`
-	Effect string     `json:"effect"`
-	Risk   string     `json:"risk"` // read | safe | mutate | danger
-	Hosts  []string   `json:"hosts,omitempty"`
-	Paths  []string   `json:"paths,omitempty"`
-	Span   lexer.Span `json:"span"`
+	Pub      bool       `json:"pub"`
+	Name     string     `json:"name"`
+	Effect   string     `json:"effect"`
+	Risk     string     `json:"risk"` // read | safe | mutate | danger
+	Hosts    []string   `json:"hosts,omitempty"`
+	Paths    []string   `json:"paths,omitempty"`
+	Commands []string   `json:"commands,omitempty"`
+	Span     lexer.Span `json:"span"`
 }
 
 func (d *CapDecl) declNode()           {}
@@ -220,6 +224,39 @@ type ForStmt struct {
 
 func (s *ForStmt) stmtNode()           {}
 func (s *ForStmt) GetSpan() lexer.Span { return s.Span }
+
+type WhileStmt struct {
+	Cond Expr       `json:"cond"`
+	Body []Stmt     `json:"body,omitempty"`
+	Span lexer.Span `json:"span"`
+}
+
+func (s *WhileStmt) stmtNode()           {}
+func (s *WhileStmt) GetSpan() lexer.Span { return s.Span }
+
+type BreakStmt struct {
+	Span lexer.Span `json:"span"`
+}
+
+func (s *BreakStmt) stmtNode()           {}
+func (s *BreakStmt) GetSpan() lexer.Span { return s.Span }
+
+type ContinueStmt struct {
+	Span lexer.Span `json:"span"`
+}
+
+func (s *ContinueStmt) stmtNode()           {}
+func (s *ContinueStmt) GetSpan() lexer.Span { return s.Span }
+
+type IndexAssignStmt struct {
+	Target Expr       `json:"target"`
+	Index  Expr       `json:"index"`
+	Value  Expr       `json:"value"`
+	Span   lexer.Span `json:"span"`
+}
+
+func (s *IndexAssignStmt) stmtNode()           {}
+func (s *IndexAssignStmt) GetSpan() lexer.Span { return s.Span }
 
 type ReturnStmt struct {
 	Value Expr       `json:"value"`
@@ -366,6 +403,14 @@ type VerifyExpr struct {
 
 func (e *VerifyExpr) exprNode()           {}
 func (e *VerifyExpr) GetSpan() lexer.Span { return e.Span }
+
+type TryExpr struct {
+	Target Expr       `json:"target"`
+	Span   lexer.Span `json:"span"`
+}
+
+func (e *TryExpr) exprNode()           {}
+func (e *TryExpr) GetSpan() lexer.Span { return e.Span }
 
 type IfExpr struct {
 	Cond Expr       `json:"cond"`

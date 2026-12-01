@@ -32,20 +32,25 @@ const (
 	FatArrow Kind = "=>"
 	Pipe     Kind = "|>"
 
-	Plus     Kind = "+"
-	Minus    Kind = "-"
-	Star     Kind = "*"
-	Slash    Kind = "/"
-	Pct      Kind = "%"
-	Bang     Kind = "!"
-	Eq       Kind = "=="
-	Neq      Kind = "!="
-	Lt       Kind = "<"
-	Lte      Kind = "<="
-	Gt       Kind = ">"
-	Gte      Kind = ">="
-	AmpAmp   Kind = "&&"
-	PipePipe Kind = "||"
+	Plus        Kind = "+"
+	Minus       Kind = "-"
+	Star        Kind = "*"
+	Slash       Kind = "/"
+	Pct         Kind = "%"
+	Bang        Kind = "!"
+	Question    Kind = "?"
+	PlusAssign  Kind = "+="
+	MinusAssign Kind = "-="
+	StarAssign  Kind = "*="
+	SlashAssign Kind = "/="
+	Eq          Kind = "=="
+	Neq         Kind = "!="
+	Lt          Kind = "<"
+	Lte         Kind = "<="
+	Gt          Kind = ">"
+	Gte         Kind = ">="
+	AmpAmp      Kind = "&&"
+	PipePipe    Kind = "||"
 
 	Comment Kind = "COMMENT"
 
@@ -75,6 +80,7 @@ const (
 	On           Kind = "on"
 	Failure      Kind = "failure"
 	Stop         Kind = "stop"
+	Break        Kind = "break"
 	Continue     Kind = "continue"
 	Require      Kind = "require"
 	Approval     Kind = "approval"
@@ -83,6 +89,7 @@ const (
 	With         Kind = "with"
 	Within       Kind = "within"
 	For          Kind = "for"
+	While        Kind = "while"
 	In           Kind = "in"
 	Return       Kind = "return"
 	Allow        Kind = "allow"
@@ -127,6 +134,7 @@ var keywords = map[string]Kind{
 	"on":           On,
 	"failure":      Failure,
 	"stop":         Stop,
+	"break":        Break,
 	"continue":     Continue,
 	"require":      Require,
 	"approval":     Approval,
@@ -135,6 +143,7 @@ var keywords = map[string]Kind{
 	"with":         With,
 	"within":       Within,
 	"for":          For,
+	"while":        While,
 	"in":           In,
 	"return":       Return,
 	"allow":        Allow,
@@ -232,7 +241,7 @@ func (s *scanner) scanAll() ([]Token, error) {
 			continue
 		}
 		switch r {
-		case '{', '}', '(', ')', '[', ']', ',', ':', '.', '=', '+', '-', '*', '/', '%', '<', '>', '!':
+		case '{', '}', '(', ')', '[', ']', ',', ':', '.', '=', '+', '-', '*', '/', '%', '<', '>', '!', '?':
 			s.advance(r, w)
 			k := Kind(string(r))
 			out = append(out, Token{
@@ -317,7 +326,7 @@ func (s *scanner) matchTwo() string {
 	}
 	pair := s.src[s.offset : s.offset+2]
 	switch pair {
-	case "->", "=>", "|>", "==", "!=", "<=", ">=", "&&", "||":
+	case "->", "=>", "|>", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=":
 		return pair
 	}
 	return ""

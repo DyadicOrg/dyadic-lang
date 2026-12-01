@@ -72,6 +72,13 @@ func (t Type) String() string {
 	if t.Kind == "map" && t.Key != nil && t.Elem != nil {
 		return "Map<" + t.Key.String() + ", " + t.Elem.String() + ">"
 	}
+	if t.Kind == "func" && t.Return != nil {
+		ps := make([]string, len(t.Params))
+		for i, p := range t.Params {
+			ps[i] = p.String()
+		}
+		return "fn(" + strings.Join(ps, ", ") + ") -> " + t.Return.String()
+	}
 	if t.Name != "" {
 		if len(t.Args) > 0 {
 			parts := make([]string, len(t.Args))
@@ -140,6 +147,9 @@ type Program struct {
 	Agents             map[string]*ast.AgentDecl
 	LocalAgents        map[string]map[string]*ast.AgentDecl
 	Functions          map[string]*ast.FuncDecl
+	FunctionAmb        map[string]bool
+	FuncModule         map[*ast.FuncDecl]string
+	CanonicalFuncs     map[*ast.FuncDecl]string
 	QualifiedTypes     map[string]*ast.TypeDecl
 	QualifiedEnums     map[string]*ast.EnumDecl
 	QualifiedFunctions map[string]*ast.FuncDecl
@@ -157,6 +167,19 @@ type Program struct {
 	Diagnostics        []Diagnostic
 }
 
+// CanonicalFuncName returns the unique compiled symbol name for fn within this program.
+func (p *Program) CanonicalFuncName(fn *ast.FuncDecl) string {
+	if fn == nil {
+		return ""
+	}
+	if p != nil && p.CanonicalFuncs != nil {
+		if name, ok := p.CanonicalFuncs[fn]; ok && name != "" {
+			return name
+		}
+	}
+	return fn.Name
+}
+
 type symbolMeta struct {
 	Module string
 	Pub    bool
@@ -168,6 +191,7 @@ type checker struct {
 	currentFile *ast.ModuleFile
 	currentFunc *ast.FuncDecl
 	inLambda    bool
+	loopDepth   int
 	grantedCaps map[string]*ast.CapDecl
 	approved    map[string]bool
 	env         map[string]Type
@@ -188,6 +212,9 @@ func Check(ws *project.Workspace, files []*ast.ModuleFile) (*Program, error) {
 		Agents:             make(map[string]*ast.AgentDecl),
 		LocalAgents:        make(map[string]map[string]*ast.AgentDecl),
 		Functions:          make(map[string]*ast.FuncDecl),
+		FunctionAmb:        make(map[string]bool),
+		FuncModule:         make(map[*ast.FuncDecl]string),
+		CanonicalFuncs:     make(map[*ast.FuncDecl]string),
 		QualifiedTypes:     make(map[string]*ast.TypeDecl),
 		QualifiedEnums:     make(map[string]*ast.EnumDecl),
 		QualifiedFunctions: make(map[string]*ast.FuncDecl),
@@ -248,6 +275,7 @@ func (c *checker) collectSymbols(files []*ast.ModuleFile) {
 	c.prog.Modules["std.verify"] = true
 	c.prog.Modules["std.math"] = true
 	c.prog.Modules["std.selfhost"] = true
+	c.prog.Modules["std.compiler"] = true
 
 	for _, mf := range files {
 		modName := moduleNameOfFile(mf)
@@ -321,26 +349,55 @@ func (c *checker) collectSymbols(files []*ast.ModuleFile) {
 					c.prog.SymbolOrigin["agent:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 				}
 			case *ast.FuncDecl:
+				c.prog.FuncModule[d] = modName
+				qKey := d.Name
+				if modName != "" {
+					qKey = modName + "." + d.Name
+				}
+				if prevQ, existsQ := c.prog.QualifiedFunctions[qKey]; existsQ {
+					if !prevQ.HasBody && d.HasBody {
+						c.prog.QualifiedFunctions[qKey] = d
+					} else if prevQ.HasBody && !d.HasBody {
+						// Signature declaration matches existing body in same module.
+					} else if modName != "" {
+						c.errf(d.Span, "duplicate function %q in module %q", d.Name, modName)
+					}
+				} else {
+					c.prog.QualifiedFunctions[qKey] = d
+				}
+
 				if prev, exists := c.prog.Functions[d.Name]; exists {
-					if !prev.HasBody && d.HasBody {
+					if modName != "" && c.prog.FuncModule[prev] != "" && c.prog.FuncModule[prev] != modName {
+						c.prog.FunctionAmb[d.Name] = true
+					} else if !prev.HasBody && d.HasBody {
 						c.prog.Functions[d.Name] = d
 						c.prog.SymbolOrigin["func:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 					} else if prev.HasBody && !d.HasBody {
 						// Signature declaration matches existing body.
-					} else {
+					} else if modName == "" {
 						c.errf(d.Span, "duplicate function %q", d.Name)
 					}
 				} else {
 					c.prog.Functions[d.Name] = d
 					c.prog.SymbolOrigin["func:"+d.Name] = symbolMeta{Module: modName, Pub: d.Pub, System: isSys}
 				}
-				if modName != "" {
-					if prevQ, existsQ := c.prog.QualifiedFunctions[modName+"."+d.Name]; !existsQ || (!prevQ.HasBody && d.HasBody) {
-						c.prog.QualifiedFunctions[modName+"."+d.Name] = d
-					}
-				}
 			case *ast.TestDecl:
 				c.prog.Tests = append(c.prog.Tests, d)
+			}
+		}
+	}
+
+	for _, mf := range files {
+		modName := moduleNameOfFile(mf)
+		for _, decl := range mf.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			if c.prog.FunctionAmb[fn.Name] && modName != "" {
+				c.prog.CanonicalFuncs[fn] = modName + "::" + fn.Name
+			} else {
+				c.prog.CanonicalFuncs[fn] = fn.Name
 			}
 		}
 	}
@@ -435,21 +492,30 @@ func (c *checker) validateAgent(ag *ast.AgentDecl, callerCaps map[string]*ast.Ca
 }
 
 func (c *checker) checkAllFunctions() {
-	seen := make(map[string]bool)
+	seen := make(map[*ast.FuncDecl]bool)
 	for _, mf := range c.prog.Files {
 		c.currentFile = mf
+		modName := moduleNameOfFile(mf)
 		for _, decl := range mf.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok {
 				continue
 			}
-			if !fn.HasBody && c.prog.Functions[fn.Name] != fn {
+			qKey := fn.Name
+			if modName != "" {
+				qKey = modName + "." + fn.Name
+			}
+			canonical := c.prog.QualifiedFunctions[qKey]
+			if canonical == nil {
+				canonical = c.prog.Functions[fn.Name]
+			}
+			if !fn.HasBody && canonical != fn {
 				continue
 			}
-			if seen[fn.Name] {
+			if seen[fn] {
 				continue
 			}
-			seen[fn.Name] = true
+			seen[fn] = true
 			c.checkFunction(fn)
 		}
 	}
@@ -619,6 +685,7 @@ func (c *checker) checkStmt(stmt ast.Stmt) Type {
 			elemType = TaintedOf(elemType)
 		}
 		saved := c.cloneEnv()
+		c.loopDepth++
 		if s.IndexName != "" {
 			c.env[s.IndexName] = TypeInt
 		}
@@ -626,7 +693,63 @@ func (c *checker) checkStmt(stmt ast.Stmt) Type {
 		for _, bodyStmt := range s.Body {
 			c.checkStmt(bodyStmt)
 		}
+		c.loopDepth--
 		c.env = saved
+		return TypeVoid
+	case *ast.WhileStmt:
+		condT := c.checkExpr(s.Cond)
+		if condT.UnwrapTaint().Kind != "bool" && condT.Kind != "any" {
+			c.errf(s.Cond.GetSpan(), "while condition must evaluate to Bool, got %s", condT.String())
+		}
+		saved := c.cloneEnv()
+		c.loopDepth++
+		for _, bodyStmt := range s.Body {
+			c.checkStmt(bodyStmt)
+		}
+		c.loopDepth--
+		c.env = saved
+		return TypeVoid
+	case *ast.BreakStmt:
+		if c.loopDepth <= 0 {
+			c.errf(s.Span, "break used outside of loop")
+		}
+		return TypeVoid
+	case *ast.ContinueStmt:
+		if c.loopDepth <= 0 {
+			c.errf(s.Span, "continue used outside of loop")
+		}
+		return TypeVoid
+	case *ast.IndexAssignStmt:
+		targetT := c.checkExpr(s.Target)
+		idxT := c.checkExpr(s.Index)
+		valT := c.checkExpr(s.Value)
+		unwrapped := targetT.UnwrapTaint()
+		switch unwrapped.Kind {
+		case "list":
+			if idxT.UnwrapTaint().Kind != "int" && idxT.Kind != "any" {
+				c.errf(s.Index.GetSpan(), "list index assignment requires Int index, got %s", idxT.String())
+			}
+			if unwrapped.Elem != nil && !c.assignable(valT, *unwrapped.Elem) {
+				c.errf(s.Value.GetSpan(), "cannot assign %s to List<%s> element", valT.String(), unwrapped.Elem.String())
+			}
+		case "map":
+			if unwrapped.Key != nil && !c.assignable(idxT, *unwrapped.Key) {
+				c.errf(s.Index.GetSpan(), "map key expects %s, got %s", unwrapped.Key.String(), idxT.String())
+			}
+			if unwrapped.Elem != nil && !c.assignable(valT, *unwrapped.Elem) {
+				c.errf(s.Value.GetSpan(), "cannot assign %s to Map<%s, %s> value", valT.String(), unwrapped.Key.String(), unwrapped.Elem.String())
+			}
+		case "str":
+			c.errf(s.Span, "cannot mutate index of immutable Str")
+		case "any":
+		default:
+			c.errf(s.Span, "cannot index-assign into value of type %s", targetT.String())
+		}
+		if valT.Tainted {
+			if id, ok := s.Target.(*ast.IdentExpr); ok {
+				c.env[id.Name] = TaintedOf(unwrapped)
+			}
+		}
 		return TypeVoid
 	case *ast.ReturnStmt:
 		if s.Value == nil {
@@ -707,8 +830,10 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		if ag := c.lookupAgent(e.Name); ag != nil {
 			return Type{Kind: "agent", Name: ag.Name}
 		}
-		if _, ok := c.prog.Functions[e.Name]; ok {
-			return Type{Kind: "func", Name: e.Name}
+		if fn, ok, _ := c.resolveFuncTarget(e.Name); ok && fn != nil {
+			c.checkFuncDeclVisibility(fn, e.Span)
+			c.prog.ResolvedCalls[e] = c.prog.CanonicalFuncName(fn)
+			return c.funcDeclType(fn)
 		}
 		switch e.Name {
 		case "io", "net", "fs", "memory", "agent", "shell", "workspace":
@@ -947,8 +1072,11 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 		}
 		if targetT.Kind == "module_ns" {
 			if qfn, ok := c.prog.QualifiedFunctions[targetT.Name+"."+e.Field]; ok {
-				c.checkVisibility("func", qfn.Name, e.Span)
-				return Type{Kind: "func", Name: qfn.Name, Module: targetT.Name}
+				c.checkFuncDeclVisibility(qfn, e.Span)
+				c.prog.ResolvedCalls[e] = c.prog.CanonicalFuncName(qfn)
+				ft := c.funcDeclType(qfn)
+				ft.Module = targetT.Name
+				return ft
 			}
 			if qed, ok := c.prog.QualifiedEnums[targetT.Name+"."+e.Field]; ok {
 				c.checkVisibility("enum", qed.Name, e.Span)
@@ -1022,6 +1150,33 @@ func (c *checker) inferExpr(expr ast.Expr) Type {
 	case *ast.VerifyExpr:
 		inner := c.checkExpr(e.Target)
 		return inner.UnwrapTaint()
+
+	case *ast.TryExpr:
+		inner := c.checkExpr(e.Target)
+		unwrapped := inner.UnwrapTaint()
+		if unwrapped.Kind != "enum" || (unwrapped.Name != "Result" && unwrapped.Name != "Option") {
+			c.errf(e.Span, "operator ? expects Result<T, E> or Option<T>, got %s", inner.String())
+			return TypeAny
+		}
+		if c.currentFunc == nil {
+			return TypeAny
+		}
+		fnRet := c.resolveTypeRefWithSubst(c.currentFunc.ReturnType, c.currentFunc.Span, nil).UnwrapTaint()
+		if fnRet.Kind != "enum" || fnRet.Name != unwrapped.Name {
+			c.errf(e.Span, "operator ? on %s requires enclosing function %q to return %s, got %s", unwrapped.Name, c.currentFunc.Name, unwrapped.Name, fnRet.String())
+		} else if unwrapped.Name == "Result" && len(unwrapped.Args) >= 2 && len(fnRet.Args) >= 2 {
+			if !c.assignable(unwrapped.Args[1], fnRet.Args[1]) {
+				c.errf(e.Span, "operator ? error type %s cannot convert to %s", unwrapped.Args[1].String(), fnRet.Args[1].String())
+			}
+		}
+		okType := TypeAny
+		if len(unwrapped.Args) >= 1 {
+			okType = unwrapped.Args[0]
+		}
+		if inner.Tainted {
+			return TaintedOf(okType)
+		}
+		return okType
 
 	case *ast.IfExpr:
 		condT := c.checkExpr(e.Cond)
@@ -1209,6 +1364,17 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 
 	// Calling a locally bound closure/function value
 	if localT, isLocal := c.env[name]; isLocal && localT.Kind == "func" {
+		if len(localT.Params) > 0 || localT.Return != nil {
+			if len(argTypes) != len(localT.Params) {
+				c.errf(call.Span, "function value %q expects %d arguments, got %d", name, len(localT.Params), len(argTypes))
+			} else {
+				for i, pt := range localT.Params {
+					if !c.assignable(argTypes[i], pt) {
+						c.errf(call.Args[i].GetSpan(), "argument %d of %q expects %s, got %s", i+1, name, pt.String(), argTypes[i].String())
+					}
+				}
+			}
+		}
 		if localT.Return != nil {
 			return *localT.Return
 		}
@@ -1371,6 +1537,14 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 		c.requireEffect(call, []string{"fs.read", "fs"}, true)
 		c.rejectTaintedArgs(call, argTypes, name)
 		return TypeStr
+	case "fs.exists":
+		c.requireEffect(call, []string{"fs.read", "fs"}, true)
+		c.rejectTaintedArgs(call, argTypes, name)
+		return TypeBool
+	case "fs.list":
+		c.requireEffect(call, []string{"fs.read", "fs"}, true)
+		c.rejectTaintedArgs(call, argTypes, name)
+		return ListOf(TypeStr)
 	case "fs.write":
 		capDecl := c.requireEffect(call, []string{"fs.write", "fs"}, false)
 		if capDecl != nil && RiskRank(capDecl.Risk) < RiskRank("mutate") {
@@ -1440,24 +1614,17 @@ func (c *checker) checkCall(call *ast.CallExpr) Type {
 	}
 
 	// User-declared function (`fn`, `fx`, `workflow`), including module-qualified imports.
-	target, ok := c.prog.Functions[name]
+	target, ok, errMsg := c.resolveFuncTarget(name)
 	if !ok {
-		if lastDot := strings.LastIndexByte(name, '.'); lastDot > 0 {
-			modAlias, fnName := name[:lastDot], name[lastDot+1:]
-			if modPath, aliasOK := c.resolveModuleAlias(modAlias); aliasOK {
-				if qfn, qok := c.prog.QualifiedFunctions[modPath+"."+fnName]; qok {
-					target = qfn
-					ok = true
-					c.prog.ResolvedCalls[call] = qfn.Name
-				}
-			}
+		if errMsg != "" {
+			c.errf(call.Span, "%s", errMsg)
+		} else {
+			c.errf(call.Span, "undefined function %q", name)
 		}
-	}
-	if !ok {
-		c.errf(call.Span, "undefined function %q", name)
 		return TypeAny
 	}
-	c.checkVisibility("func", target.Name, call.Span)
+	c.prog.ResolvedCalls[call] = c.prog.CanonicalFuncName(target)
+	c.checkFuncDeclVisibility(target, call.Span)
 
 	if (target.Effectful || target.Workflow) && !c.currentFunc.Effectful && !c.currentFunc.Workflow {
 		c.errf(call.Span, "pure fn %q cannot call effectful function %q", c.currentFunc.Name, target.Name)
@@ -1534,6 +1701,17 @@ func (c *checker) resolveTypeRef(ref ast.TypeRef, span lexer.Span) Type {
 }
 
 func (c *checker) resolveTypeRefWithSubst(ref ast.TypeRef, span lexer.Span, subst map[string]Type) Type {
+	if ref.IsFunc {
+		params := make([]Type, len(ref.Params))
+		for i, p := range ref.Params {
+			params[i] = c.resolveTypeRefWithSubst(p, span, subst)
+		}
+		ret := TypeVoid
+		if ref.Return != nil {
+			ret = c.resolveTypeRefWithSubst(*ref.Return, span, subst)
+		}
+		return FuncOf(params, ret)
+	}
 	if subst != nil {
 		if t, ok := subst[ref.Name]; ok {
 			return t
@@ -1769,7 +1947,105 @@ func (c *checker) assignable(from, to Type) bool {
 		}
 		return true
 	}
+	if from.Kind == "func" && to.Kind == "func" {
+		if from.Return == nil && to.Return == nil {
+			return true
+		}
+		if len(from.Params) != len(to.Params) {
+			return false
+		}
+		for i := range from.Params {
+			if !c.assignable(to.Params[i], from.Params[i]) && !c.assignable(from.Params[i], to.Params[i]) {
+				return false
+			}
+		}
+		if from.Return != nil && to.Return != nil {
+			return c.assignable(*from.Return, *to.Return)
+		}
+		return true
+	}
 	return from.Kind == to.Kind
+}
+
+func (c *checker) funcDeclType(fn *ast.FuncDecl) Type {
+	if fn == nil {
+		return TypeAny
+	}
+	params := make([]Type, len(fn.Params))
+	subst := make(map[string]Type, len(fn.TypeParams))
+	for _, tp := range fn.TypeParams {
+		subst[tp] = TypeAny
+	}
+	for i, p := range fn.Params {
+		params[i] = c.resolveTypeRefWithSubst(p.Type, p.Span, subst)
+	}
+	ret := c.resolveTypeRefWithSubst(fn.ReturnType, fn.Span, subst)
+	return FuncOf(params, ret)
+}
+
+func (c *checker) checkFuncDeclVisibility(fn *ast.FuncDecl, span lexer.Span) {
+	if fn == nil || c.currentFile == nil {
+		return
+	}
+	curMod := moduleNameOfFile(c.currentFile)
+	if curMod == "" {
+		return
+	}
+	fnMod := c.prog.FuncModule[fn]
+	if fnMod == "" || fnMod == curMod || fn.Pub {
+		return
+	}
+	c.errf(span, "func %q in module %q is private; mark it pub to use from module %q", fn.Name, fnMod, curMod)
+}
+
+func (c *checker) resolveFuncTarget(name string) (*ast.FuncDecl, bool, string) {
+	if lastDot := strings.LastIndexByte(name, '.'); lastDot > 0 {
+		modAlias, fnName := name[:lastDot], name[lastDot+1:]
+		if modPath, aliasOK := c.resolveModuleAlias(modAlias); aliasOK {
+			if qfn, qok := c.prog.QualifiedFunctions[modPath+"."+fnName]; qok {
+				return qfn, true, ""
+			}
+		}
+		return nil, false, ""
+	}
+	if c.currentFile != nil {
+		curMod := moduleNameOfFile(c.currentFile)
+		if curMod != "" {
+			if qfn, ok := c.prog.QualifiedFunctions[curMod+"."+name]; ok {
+				return qfn, true, ""
+			}
+		}
+	}
+	if !c.prog.FunctionAmb[name] {
+		if target, ok := c.prog.Functions[name]; ok {
+			return target, true, ""
+		}
+		return nil, false, ""
+	}
+	if c.currentFile == nil {
+		return nil, false, fmt.Sprintf("ambiguous function %q across modules; qualify with module alias", name)
+	}
+	var pubMatches []*ast.FuncDecl
+	var privMatch *ast.FuncDecl
+	for _, imp := range c.currentFile.Imports {
+		if qfn, ok := c.prog.QualifiedFunctions[imp.Path+"."+name]; ok {
+			if qfn.Pub {
+				pubMatches = append(pubMatches, qfn)
+			} else if privMatch == nil {
+				privMatch = qfn
+			}
+		}
+	}
+	if len(pubMatches) == 1 {
+		return pubMatches[0], true, ""
+	}
+	if len(pubMatches) > 1 {
+		return nil, false, fmt.Sprintf("ambiguous function %q across imported modules; qualify with module alias", name)
+	}
+	if privMatch != nil {
+		return privMatch, true, ""
+	}
+	return nil, false, ""
 }
 
 func (c *checker) lookupAgent(name string) *ast.AgentDecl {

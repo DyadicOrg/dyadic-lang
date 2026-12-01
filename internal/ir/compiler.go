@@ -40,11 +40,12 @@ func Compile(prog *types.Program) (*IRModule, error) {
 	for _, k := range capNames {
 		c := prog.Caps[k]
 		mod.Capabilities = append(mod.Capabilities, IRCap{
-			Name:   c.Name,
-			Effect: c.Effect,
-			Risk:   c.Risk,
-			Hosts:  append([]string(nil), c.Hosts...),
-			Paths:  append([]string(nil), c.Paths...),
+			Name:     c.Name,
+			Effect:   c.Effect,
+			Risk:     c.Risk,
+			Hosts:    append([]string(nil), c.Hosts...),
+			Paths:    append([]string(nil), c.Paths...),
+			Commands: append([]string(nil), c.Commands...),
 		})
 	}
 
@@ -78,11 +79,19 @@ func Compile(prog *types.Program) (*IRModule, error) {
 			}
 			variants = append(variants, IREnumVariant{Name: v.Name, Fields: fields})
 		}
-		mod.Enums = append(mod.Enums, IREnum{Name: ed.Name, Variants: variants})
+		mod.Enums = append(mod.Enums, IREnum{
+			Name:       ed.Name,
+			TypeParams: append([]string(nil), ed.TypeParams...),
+			Variants:   variants,
+		})
 	}
 
 	seenFuncs := make(map[string]bool)
 	for _, mf := range prog.Files {
+		modFileName := mf.Module
+		if modFileName == "" && mf.Package != nil {
+			modFileName = mf.Package.Name
+		}
 		for _, decl := range mf.Decls {
 			if td, ok := decl.(*ast.TestDecl); ok {
 				body := make([]IRStmt, len(td.Body))
@@ -100,18 +109,26 @@ func Compile(prog *types.Program) (*IRModule, error) {
 			if !ok {
 				continue
 			}
-			canonical := prog.Functions[fn.Name]
-			if canonical == nil || seenFuncs[fn.Name] {
+			canonName := prog.CanonicalFuncName(fn)
+			qKey := fn.Name
+			if modFileName != "" {
+				qKey = modFileName + "." + fn.Name
+			}
+			canonical := prog.QualifiedFunctions[qKey]
+			if canonical == nil {
+				canonical = prog.Functions[fn.Name]
+			}
+			if canonical == nil || seenFuncs[canonName] {
 				continue
 			}
 			if !fn.HasBody && canonical != fn {
 				continue
 			}
-			seenFuncs[fn.Name] = true
+			seenFuncs[canonName] = true
 
-			mod.Functions = append(mod.Functions, compileFunction(canonical, prog))
+			mod.Functions = append(mod.Functions, compileFunction(canonical, modFileName, canonName, prog))
 			if canonical.HasBody && (canonical.Workflow || canonical.Effectful) {
-				g, err := compileGraph(prog, canonical)
+				g, err := compileGraph(prog, canonical, canonName)
 				if err != nil {
 					return nil, err
 				}
@@ -205,9 +222,11 @@ func computeSourceHash(prog *types.Program) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func compileFunction(fn *ast.FuncDecl, prog *types.Program) IRFunction {
+func compileFunction(fn *ast.FuncDecl, modName, canonName string, prog *types.Program) IRFunction {
 	out := IRFunction{
-		Name:         fn.Name,
+		Name:         canonName,
+		Module:       modName,
+		TypeParams:   append([]string(nil), fn.TypeParams...),
 		Pub:          fn.Pub,
 		Effectful:    fn.Effectful,
 		Speculatable: fn.Speculatable,
@@ -229,19 +248,20 @@ func compileFunction(fn *ast.FuncDecl, prog *types.Program) IRFunction {
 type graphBuilder struct {
 	prog         *types.Program
 	fn           *ast.FuncDecl
-	boundNode    map[string]string
+	boundRef     map[string]FutureRef
 	usedIDs      map[string]int
 	lastApproval map[string]string
 	lastMutateID string
+	pendingReads []string
 	nodes        []IRNode
 	nodeByID     map[string]*IRNode
 }
 
-func compileGraph(prog *types.Program, fn *ast.FuncDecl) (IRGraph, error) {
+func compileGraph(prog *types.Program, fn *ast.FuncDecl, canonName string) (IRGraph, error) {
 	b := &graphBuilder{
 		prog:         prog,
 		fn:           fn,
-		boundNode:    make(map[string]string),
+		boundRef:     make(map[string]FutureRef),
 		usedIDs:      make(map[string]int),
 		lastApproval: make(map[string]string),
 		nodeByID:     make(map[string]*IRNode),
@@ -249,7 +269,7 @@ func compileGraph(prog *types.Program, fn *ast.FuncDecl) (IRGraph, error) {
 
 	budget := resolveGraphBudget(prog, fn)
 	g := IRGraph{
-		Name:       fn.Name,
+		Name:       canonName,
 		Workflow:   fn.Workflow,
 		ReturnType: formatTypeRef(fn.ReturnType),
 		Caps:       append([]string(nil), fn.Caps...),
@@ -271,46 +291,67 @@ func compileGraph(prog *types.Program, fn *ast.FuncDecl) (IRGraph, error) {
 			id := b.allocID(s.Name)
 			node := b.buildExprNode(id, s.Name, s.Value, s.Mod, s.Span)
 			b.addNode(node)
-			b.boundNode[s.Name] = id
+			b.boundRef[s.Name] = FutureRef{Node: id}
 			g.ResultNode = id
 
 		case *ast.AssignStmt:
 			id := b.allocID(s.Name)
 			node := b.buildExprNode(id, s.Name, s.Value, ast.Modifiers{}, s.Span)
 			b.addNode(node)
-			b.boundNode[s.Name] = id
+			b.boundRef[s.Name] = FutureRef{Node: id}
 			g.ResultNode = id
 
-		case *ast.ForStmt:
+		case *ast.IndexAssignStmt:
 			depsMap := make(map[string]bool)
-			lowered := lowerStmt(s, b.boundNode, depsMap, prog)
-			if b.lastMutateID != "" {
-				depsMap[b.lastMutateID] = true
+			lowered := lowerStmt(s, b.boundRef, depsMap, prog)
+			bindName := ""
+			if idExpr, ok := s.Target.(*ast.IdentExpr); ok {
+				bindName = idExpr.Name
 			}
-			deps := make([]string, 0, len(depsMap))
-			for d := range depsMap {
-				deps = append(deps, d)
+			slug := "set_" + bindName
+			if bindName == "" {
+				slug = "set_index"
 			}
-			sort.Strings(deps)
-			id := b.allocID("for_" + s.VarName)
+			id := b.allocID(slug)
+			deps := sortedKeys(depsMap)
 			node := IRNode{
 				ID:        id,
-				Op:        "branch",
-				Symbol:    "for",
-				Inputs:    []IRExpr{{Kind: "if", Cond: &IRExpr{Kind: "lit", LitKind: "bool", Value: true}, Then: []IRStmt{lowered}}},
+				Bind:      bindName,
+				Op:        "pure_call",
+				Symbol:    "__index_set",
+				Inputs:    lowered.Args,
 				DependsOn: deps,
 				Span:      s.Span,
 			}
 			b.addNode(node)
-			b.lastMutateID = id
+			if bindName != "" {
+				b.boundRef[bindName] = FutureRef{Node: id}
+			}
 			g.ResultNode = id
+
+		case *ast.ForStmt:
+			node := b.buildLoopNode(s, "for_"+s.VarName, "for", s.Span, prog)
+			b.addNode(node)
+			b.lastMutateID = node.ID
+			g.ResultNode = node.ID
+
+		case *ast.WhileStmt:
+			node := b.buildLoopNode(s, "while", "while", s.Span, prog)
+			b.addNode(node)
+			b.lastMutateID = node.ID
+			g.ResultNode = node.ID
 
 		case *ast.RequireApprovalStmt:
 			id := b.allocID("approve_" + s.Target)
-			deps := []string{}
+			depsMap := make(map[string]bool)
 			if b.lastMutateID != "" {
-				deps = append(deps, b.lastMutateID)
+				depsMap[b.lastMutateID] = true
 			}
+			for _, rid := range b.pendingReads {
+				depsMap[rid] = true
+			}
+			b.pendingReads = nil
+			deps := sortedKeys(depsMap)
 			risk := "mutate"
 			if c, ok := prog.Caps[s.Target]; ok {
 				risk = c.Risk
@@ -335,8 +376,8 @@ func compileGraph(prog *types.Program, fn *ast.FuncDecl) (IRGraph, error) {
 				continue
 			}
 			if ident, ok := s.Value.(*ast.IdentExpr); ok {
-				if existing, bound := b.boundNode[ident.Name]; bound {
-					g.ResultNode = existing
+				if existing, bound := b.boundRef[ident.Name]; bound && existing.Field == "" {
+					g.ResultNode = existing.Node
 					continue
 				}
 			}
@@ -385,6 +426,9 @@ func compileGraph(prog *types.Program, fn *ast.FuncDecl) (IRGraph, error) {
 			"speculatable":      n.Speculatable,
 			"tainted_output":    n.TaintedOutput,
 			"inputs":            n.Inputs,
+			"loop_init":         n.LoopInit,
+			"loop_out":          n.LoopOut,
+			"body":              n.Body,
 			"when":              n.When,
 			"depends_on":        n.DependsOn,
 			"depends_on_hashes": depHashes,
@@ -420,11 +464,11 @@ func compileGraph(prog *types.Program, fn *ast.FuncDecl) (IRGraph, error) {
 
 func (b *graphBuilder) buildExprNode(id, bind string, expr ast.Expr, mod ast.Modifiers, span lexer.Span) IRNode {
 	depsMap := make(map[string]bool)
-	lowered := lowerExpr(expr, b.boundNode, depsMap, b.prog)
+	lowered := lowerExpr(expr, b.boundRef, depsMap, b.prog)
 
 	var whenExpr *IRExpr
 	if mod.When != nil {
-		w := lowerExpr(mod.When, b.boundNode, depsMap, b.prog)
+		w := lowerExpr(mod.When, b.boundRef, depsMap, b.prog)
 		whenExpr = &w
 	}
 
@@ -437,6 +481,14 @@ func (b *graphBuilder) buildExprNode(id, bind string, expr ast.Expr, mod ast.Mod
 	}
 	if b.lastMutateID != "" && (risk == "mutate" || risk == "danger" || op == "effect_call" || op == "speculate_read" || op == "agent_run") {
 		depsMap[b.lastMutateID] = true
+	}
+	if risk == "mutate" || risk == "danger" {
+		for _, rid := range b.pendingReads {
+			depsMap[rid] = true
+		}
+		b.pendingReads = nil
+	} else if op == "speculate_read" || op == "effect_call" {
+		b.pendingReads = append(b.pendingReads, id)
 	}
 
 	tainted := false
@@ -490,7 +542,7 @@ func (b *graphBuilder) classifyNode(expr ast.Expr, lowered IRExpr) (op, symbol, 
 			}
 			expr = synth
 			depsDummy := map[string]bool{}
-			lowered = lowerExpr(synth, b.boundNode, depsDummy, b.prog)
+			lowered = lowerExpr(synth, b.boundRef, depsDummy, b.prog)
 		}
 	}
 
@@ -524,7 +576,7 @@ func (b *graphBuilder) classifyNode(expr ast.Expr, lowered IRExpr) (op, symbol, 
 			}
 			return "effect_call", name, capName, risk, false, lowered.Args
 		}
-		if target, ok := b.prog.Functions[name]; ok && (target.Effectful || target.Workflow) {
+		if target := lookupIRFuncDecl(b.prog, name); target != nil && (target.Effectful || target.Workflow) {
 			if target.Speculatable {
 				return "speculate_read", name, capName, "read", true, lowered.Args
 			}
@@ -552,7 +604,180 @@ func (b *graphBuilder) addNode(n IRNode) {
 	b.nodeByID[n.ID] = &b.nodes[len(b.nodes)-1]
 }
 
-func lowerStmt(st ast.Stmt, bound map[string]string, deps map[string]bool, prog *types.Program) IRStmt {
+func (b *graphBuilder) buildLoopNode(loopAst ast.Stmt, slug, symbol string, span lexer.Span, prog *types.Program) IRNode {
+	reads := make(map[string]bool)
+	writes := make(map[string]bool)
+	collectLoopVarsStmt(loopAst, reads, writes)
+
+	depsMap := make(map[string]bool)
+	if b.lastMutateID != "" {
+		depsMap[b.lastMutateID] = true
+	}
+	for _, rid := range b.pendingReads {
+		depsMap[rid] = true
+	}
+	b.pendingReads = nil
+
+	loopInit := make(map[string]IRExpr)
+	allVars := make(map[string]bool)
+	for v := range reads {
+		allVars[v] = true
+	}
+	for v := range writes {
+		allVars[v] = true
+	}
+	for _, v := range sortedKeys(allVars) {
+		if ref, ok := b.boundRef[v]; ok {
+			depsMap[ref.Node] = true
+			r := ref
+			loopInit[v] = IRExpr{Kind: "future", Future: &r}
+		}
+	}
+
+	var loopOut []string
+	for _, v := range sortedKeys(writes) {
+		if _, ok := b.boundRef[v]; ok {
+			loopOut = append(loopOut, v)
+		}
+	}
+
+	loweredLoop := lowerStmt(loopAst, nil, nil, prog)
+	id := b.allocID(slug)
+	for _, v := range loopOut {
+		b.boundRef[v] = FutureRef{Node: id, Field: v}
+	}
+	if len(loopInit) == 0 {
+		loopInit = nil
+	}
+
+	return IRNode{
+		ID:        id,
+		Op:        "loop",
+		Symbol:    symbol,
+		LoopInit:  loopInit,
+		LoopOut:   loopOut,
+		Body:      []IRStmt{loweredLoop},
+		DependsOn: sortedKeys(depsMap),
+		Span:      span,
+	}
+}
+
+func collectLoopVarsStmt(st ast.Stmt, reads, writes map[string]bool) {
+	if st == nil {
+		return
+	}
+	switch s := st.(type) {
+	case *ast.LetStmt:
+		collectLoopVarsExpr(s.Value, reads)
+		collectLoopVarsExpr(s.Mod.When, reads)
+	case *ast.AssignStmt:
+		writes[s.Name] = true
+		collectLoopVarsExpr(s.Value, reads)
+	case *ast.IndexAssignStmt:
+		if id, ok := s.Target.(*ast.IdentExpr); ok {
+			reads[id.Name] = true
+			writes[id.Name] = true
+		} else {
+			collectLoopVarsExpr(s.Target, reads)
+		}
+		collectLoopVarsExpr(s.Index, reads)
+		collectLoopVarsExpr(s.Value, reads)
+	case *ast.ForStmt:
+		collectLoopVarsExpr(s.Iterable, reads)
+		for _, bst := range s.Body {
+			collectLoopVarsStmt(bst, reads, writes)
+		}
+	case *ast.WhileStmt:
+		collectLoopVarsExpr(s.Cond, reads)
+		for _, bst := range s.Body {
+			collectLoopVarsStmt(bst, reads, writes)
+		}
+	case *ast.ReturnStmt:
+		collectLoopVarsExpr(s.Value, reads)
+	case *ast.ExprStmt:
+		collectLoopVarsExpr(s.Expr, reads)
+		collectLoopVarsExpr(s.Mod.When, reads)
+	}
+}
+
+func collectLoopVarsExpr(expr ast.Expr, reads map[string]bool) {
+	if expr == nil {
+		return
+	}
+	switch e := expr.(type) {
+	case *ast.IdentExpr:
+		reads[e.Name] = true
+	case *ast.ListExpr:
+		for _, it := range e.Items {
+			collectLoopVarsExpr(it, reads)
+		}
+	case *ast.MapExpr:
+		for _, ent := range e.Entries {
+			collectLoopVarsExpr(ent.Key, reads)
+			collectLoopVarsExpr(ent.Value, reads)
+		}
+	case *ast.LambdaExpr:
+		for _, st := range e.Body {
+			collectLoopVarsStmt(st, reads, make(map[string]bool))
+		}
+	case *ast.StructExpr:
+		for _, f := range e.Fields {
+			collectLoopVarsExpr(f.Value, reads)
+		}
+	case *ast.UnaryExpr:
+		collectLoopVarsExpr(e.Expr, reads)
+	case *ast.BinaryExpr:
+		collectLoopVarsExpr(e.Left, reads)
+		collectLoopVarsExpr(e.Right, reads)
+	case *ast.FieldExpr:
+		collectLoopVarsExpr(e.Target, reads)
+	case *ast.IndexExpr:
+		collectLoopVarsExpr(e.Target, reads)
+		collectLoopVarsExpr(e.Index, reads)
+	case *ast.CallExpr:
+		collectLoopVarsExpr(e.Callee, reads)
+		for _, a := range e.Args {
+			collectLoopVarsExpr(a, reads)
+		}
+	case *ast.VerifyExpr:
+		collectLoopVarsExpr(e.Target, reads)
+	case *ast.TryExpr:
+		collectLoopVarsExpr(e.Target, reads)
+	case *ast.IfExpr:
+		collectLoopVarsExpr(e.Cond, reads)
+		for _, st := range e.Then {
+			collectLoopVarsStmt(st, reads, make(map[string]bool))
+		}
+		for _, st := range e.Else {
+			collectLoopVarsStmt(st, reads, make(map[string]bool))
+		}
+	case *ast.MatchExpr:
+		collectLoopVarsExpr(e.Subject, reads)
+		for _, arm := range e.Arms {
+			for _, st := range arm.Stmts {
+				collectLoopVarsStmt(st, reads, make(map[string]bool))
+			}
+			collectLoopVarsExpr(arm.Body, reads)
+		}
+	}
+}
+
+func lookupIRFuncDecl(prog *types.Program, canonName string) *ast.FuncDecl {
+	if prog == nil {
+		return nil
+	}
+	if fn, ok := prog.Functions[canonName]; ok && !prog.FunctionAmb[canonName] {
+		return fn
+	}
+	for fn, name := range prog.CanonicalFuncs {
+		if name == canonName {
+			return fn
+		}
+	}
+	return nil
+}
+
+func lowerStmt(st ast.Stmt, bound map[string]FutureRef, deps map[string]bool, prog *types.Program) IRStmt {
 	switch s := st.(type) {
 	case *ast.LetStmt:
 		e := lowerExpr(s.Value, bound, deps, prog)
@@ -560,6 +785,20 @@ func lowerStmt(st ast.Stmt, bound map[string]string, deps map[string]bool, prog 
 	case *ast.AssignStmt:
 		e := lowerExpr(s.Value, bound, deps, prog)
 		return IRStmt{Kind: "assign", Name: s.Name, Expr: &e}
+	case *ast.IndexAssignStmt:
+		rootName := ""
+		if id, ok := s.Target.(*ast.IdentExpr); ok {
+			rootName = id.Name
+		}
+		return IRStmt{
+			Kind: "index_assign",
+			Name: rootName,
+			Args: []IRExpr{
+				lowerExpr(s.Target, bound, deps, prog),
+				lowerExpr(s.Index, bound, deps, prog),
+				lowerExpr(s.Value, bound, deps, prog),
+			},
+		}
 	case *ast.ForStmt:
 		iter := lowerExpr(s.Iterable, bound, deps, prog)
 		body := make([]IRStmt, len(s.Body))
@@ -567,6 +806,17 @@ func lowerStmt(st ast.Stmt, bound map[string]string, deps map[string]bool, prog 
 			body[i] = lowerStmt(bst, bound, deps, prog)
 		}
 		return IRStmt{Kind: "for", IndexName: s.IndexName, Name: s.VarName, Expr: &iter, Body: body}
+	case *ast.WhileStmt:
+		cond := lowerExpr(s.Cond, bound, deps, prog)
+		body := make([]IRStmt, len(s.Body))
+		for i, bst := range s.Body {
+			body[i] = lowerStmt(bst, bound, deps, prog)
+		}
+		return IRStmt{Kind: "while", Expr: &cond, Body: body}
+	case *ast.BreakStmt:
+		return IRStmt{Kind: "break"}
+	case *ast.ContinueStmt:
+		return IRStmt{Kind: "continue"}
 	case *ast.ReturnStmt:
 		var ep *IRExpr
 		if s.Value != nil {
@@ -584,7 +834,7 @@ func lowerStmt(st ast.Stmt, bound map[string]string, deps map[string]bool, prog 
 	}
 }
 
-func lowerMod(m ast.Modifiers, bound map[string]string, deps map[string]bool, prog *types.Program) *IRMod {
+func lowerMod(m ast.Modifiers, bound map[string]FutureRef, deps map[string]bool, prog *types.Program) *IRMod {
 	if m.When == nil && m.Retry == 0 && m.BackoffMS == 0 && m.TimeoutMS == 0 && m.OnFailure == "" {
 		return nil
 	}
@@ -602,7 +852,7 @@ func lowerMod(m ast.Modifiers, bound map[string]string, deps map[string]bool, pr
 	}
 }
 
-func lowerExpr(expr ast.Expr, bound map[string]string, deps map[string]bool, prog *types.Program) IRExpr {
+func lowerExpr(expr ast.Expr, bound map[string]FutureRef, deps map[string]bool, prog *types.Program) IRExpr {
 	if expr == nil {
 		return IRExpr{Kind: "lit", LitKind: "bool", Value: true}
 	}
@@ -611,11 +861,17 @@ func lowerExpr(expr ast.Expr, bound map[string]string, deps map[string]bool, pro
 		return IRExpr{Kind: "lit", LitKind: e.Kind, Value: e.Value}
 	case *ast.IdentExpr:
 		if bound != nil {
-			if nid, ok := bound[e.Name]; ok {
+			if ref, ok := bound[e.Name]; ok {
 				if deps != nil {
-					deps[nid] = true
+					deps[ref.Node] = true
 				}
-				return IRExpr{Kind: "future", Future: &FutureRef{Node: nid}}
+				r := ref
+				return IRExpr{Kind: "future", Future: &r}
+			}
+		}
+		if prog != nil && prog.ResolvedCalls != nil {
+			if resolved, ok := prog.ResolvedCalls[e]; ok && resolved != "" {
+				return IRExpr{Kind: "var", Name: resolved}
 			}
 		}
 		return IRExpr{Kind: "var", Name: e.Name}
@@ -669,6 +925,11 @@ func lowerExpr(expr ast.Expr, bound map[string]string, deps map[string]bool, pro
 			Args: []IRExpr{lowerExpr(e.Left, bound, deps, prog), lowerExpr(e.Right, bound, deps, prog)},
 		}
 	case *ast.FieldExpr:
+		if prog != nil && prog.ResolvedCalls != nil {
+			if resolved, ok := prog.ResolvedCalls[e]; ok && resolved != "" {
+				return IRExpr{Kind: "var", Name: resolved}
+			}
+		}
 		if prog != nil && prog.ResolvedEnums != nil {
 			if enumName, ok := prog.ResolvedEnums[e]; ok {
 				return IRExpr{Kind: "enum_unit", Name: enumName + "." + e.Field}
@@ -696,6 +957,8 @@ func lowerExpr(expr ast.Expr, bound map[string]string, deps map[string]bool, pro
 		return IRExpr{Kind: "call", Name: resolvedCallName(prog, e), Args: args}
 	case *ast.VerifyExpr:
 		return IRExpr{Kind: "verify", Args: []IRExpr{lowerExpr(e.Target, bound, deps, prog)}}
+	case *ast.TryExpr:
+		return IRExpr{Kind: "try", Args: []IRExpr{lowerExpr(e.Target, bound, deps, prog)}}
 	case *ast.IfExpr:
 		cond := lowerExpr(e.Cond, bound, deps, prog)
 		thenStmts := make([]IRStmt, len(e.Then))
@@ -813,6 +1076,17 @@ func convertBudget(s ast.BudgetSpec, name string) IRBudget {
 }
 
 func formatTypeRef(ref ast.TypeRef) string {
+	if ref.IsFunc {
+		ps := make([]string, len(ref.Params))
+		for i, p := range ref.Params {
+			ps[i] = formatTypeRef(p)
+		}
+		ret := "Void"
+		if ref.Return != nil {
+			ret = formatTypeRef(*ref.Return)
+		}
+		return "fn(" + strings.Join(ps, ", ") + ") -> " + ret
+	}
 	if ref.Name == "" {
 		return "Void"
 	}

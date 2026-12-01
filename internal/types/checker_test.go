@@ -384,3 +384,155 @@ fn wrong_ok() -> Outcome<Int, Str> {
 		t.Fatalf("expected private qualified access error, got %v", err)
 	}
 }
+
+func TestTypeCheckerWhileTryFuncTypesIndexAssignAndModuleFuncs(t *testing.T) {
+	files := parseTestFiles(t, []struct {
+		name string
+		kind project.FileKind
+		src  string
+	}{
+		{
+			name: "alpha.dy",
+			kind: project.KindSource,
+			src: `module pkg.alpha
+pub fn score(x: Int) -> Int {
+  x + 10
+}
+`,
+		},
+		{
+			name: "beta.dy",
+			kind: project.KindSource,
+			src: `module pkg.beta
+pub fn score(x: Int) -> Int {
+  x * 10
+}
+`,
+		},
+		{
+			name: "main.dy",
+			kind: project.KindSource,
+			src: `module pkg.main
+import pkg.alpha
+import pkg.beta
+
+cap ReadDisk {
+  effect fs.read
+  paths ["**"]
+  risk read
+}
+
+cap Shell {
+  effect shell.exec
+  commands ["go version"]
+  risk danger
+}
+
+enum Option<T> {
+  Some(T),
+  None,
+}
+
+enum Result<T, E> {
+  Ok(T),
+  Err(E),
+}
+
+fn inc(x: Int) -> Int {
+  x + 1
+}
+
+fn apply_twice(f: fn(Int) -> Int, x: Int) -> Int {
+  f(f(x))
+}
+
+fn find_even(xs: List<Int>) -> Option<Int> {
+  let i = 0
+  while i < len(xs) {
+    if xs[i] % 2 == 0 {
+      return Option.Some(xs[i])
+    }
+    i += 1
+  }
+  Option.None
+}
+
+fn try_chains(xs: List<Int>, a: Result<Int, Str>) -> Result<Int, Str> {
+  let base = a?
+  let counts: Map<Str, Int> = {"total": base}
+  counts["total"] += apply_twice(inc, base)
+  let total = 0
+  let i = 0
+  while i < len(xs) {
+    i += 1
+    if xs[i - 1] < 0 {
+      continue
+    }
+    if xs[i - 1] > 100 {
+      break
+    }
+    total += xs[i - 1]
+  }
+  Result.Ok(total + counts["total"] + alpha.score(1) + beta.score(2))
+}
+
+fn unwrap_opt(o: Option<Int>) -> Option<Int> {
+  let v = o?
+  Option.Some(v + 1)
+}
+
+workflow inspect_env() -> Bool with [ReadDisk, Shell] {
+  let ok = fs.exists("notes.txt")
+  let entries = fs.list(".")
+  let out = shell.exec("go version")
+  ok && len(entries) >= 0 && len(out) >= 0
+}
+`,
+		},
+	})
+	if _, err := Check(nil, files); err != nil {
+		t.Fatalf("expected valid checks for while/try/fn-types/index_assign/module funcs, got %v", err)
+	}
+
+	rejectCases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "break_outside_loop",
+			src:  "fn bad() -> Int { break\n 1 }\n",
+			want: "break",
+		},
+		{
+			name: "continue_outside_loop",
+			src:  "fn bad() -> Int { continue\n 1 }\n",
+			want: "continue",
+		},
+		{
+			name: "non_bool_while_cond",
+			src:  "fn bad() -> Int { while 1 { return 0 }\n 1 }\n",
+			want: "Bool",
+		},
+		{
+			name: "try_outside_option_result",
+			src:  "enum Result<T, E> { Ok(T), Err(E) }\nfn bad(r: Result<Int, Str>) -> Int { r? }\n",
+			want: "Result",
+		},
+		{
+			name: "try_error_mismatch",
+			src:  "enum Result<T, E> { Ok(T), Err(E) }\nfn bad(r: Result<Int, Int>) -> Result<Int, Str> { let x = r?\n Result.Ok(x) }\n",
+			want: "error type",
+		},
+	}
+	for _, tc := range rejectCases {
+		bad := parseTestFiles(t, []struct {
+			name string
+			kind project.FileKind
+			src  string
+		}{{name: tc.name + ".dy", kind: project.KindSource, src: tc.src}})
+		if _, err := Check(nil, bad); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("case %s: expected error containing %q, got %v", tc.name, tc.want, err)
+		}
+	}
+}

@@ -44,8 +44,9 @@ type IREnumVariant struct {
 }
 
 type IREnum struct {
-	Name     string          `json:"name"`
-	Variants []IREnumVariant `json:"variants"`
+	Name       string          `json:"name"`
+	TypeParams []string        `json:"type_params,omitempty"`
+	Variants   []IREnumVariant `json:"variants"`
 }
 
 type IRTest struct {
@@ -55,7 +56,7 @@ type IRTest struct {
 }
 
 type IRExpr struct {
-	Kind    string        `json:"kind"` // lit | var | future | list | map | struct | lambda | enum_unit | unary | binary | field | index | call | verify | if | match
+	Kind    string        `json:"kind"` // lit | var | future | list | map | struct | lambda | enum_unit | unary | binary | field | index | call | verify | try | if | match
 	LitKind string        `json:"lit_kind,omitempty"`
 	Value   any           `json:"value,omitempty"`
 	Name    string        `json:"name,omitempty"`
@@ -79,9 +80,10 @@ type IRMod struct {
 }
 
 type IRStmt struct {
-	Kind      string   `json:"kind"` // let | assign | for | return | expr | require_approval
+	Kind      string   `json:"kind"` // let | assign | index_assign | for | while | break | continue | return | expr | require_approval
 	Name      string   `json:"name,omitempty"`
 	IndexName string   `json:"index_name,omitempty"`
+	Args      []IRExpr `json:"args,omitempty"`
 	Expr      *IRExpr  `json:"expr,omitempty"`
 	Body      []IRStmt `json:"body,omitempty"`
 	Reason    string   `json:"reason,omitempty"`
@@ -95,11 +97,12 @@ type IRParam struct {
 }
 
 type IRCap struct {
-	Name   string   `json:"name"`
-	Effect string   `json:"effect"`
-	Risk   string   `json:"risk"`
-	Hosts  []string `json:"hosts,omitempty"`
-	Paths  []string `json:"paths,omitempty"`
+	Name     string   `json:"name"`
+	Effect   string   `json:"effect"`
+	Risk     string   `json:"risk"`
+	Hosts    []string `json:"hosts,omitempty"`
+	Paths    []string `json:"paths,omitempty"`
+	Commands []string `json:"commands,omitempty"`
 }
 
 type IRRole struct {
@@ -134,6 +137,8 @@ type IRRule struct {
 
 type IRFunction struct {
 	Name         string    `json:"name"`
+	Module       string    `json:"module,omitempty"`
+	TypeParams   []string  `json:"type_params,omitempty"`
 	Pub          bool      `json:"pub,omitempty"`
 	Effectful    bool      `json:"effectful,omitempty"`
 	Speculatable bool      `json:"speculatable,omitempty"`
@@ -144,23 +149,26 @@ type IRFunction struct {
 }
 
 type IRNode struct {
-	ID            string     `json:"id"`
-	Bind          string     `json:"bind,omitempty"`
-	ContentHash   string     `json:"content_hash"`
-	Op            string     `json:"op"` // const | pure_call | effect_call | speculate_read | agent_run | verify_taint | approval_gate | branch | return
-	Symbol        string     `json:"symbol,omitempty"`
-	Capability    string     `json:"capability,omitempty"`
-	Risk          string     `json:"risk,omitempty"`
-	Speculatable  bool       `json:"speculatable,omitempty"`
-	TaintedOutput bool       `json:"tainted_output,omitempty"`
-	Inputs        []IRExpr   `json:"inputs,omitempty"`
-	When          *IRExpr    `json:"when,omitempty"`
-	DependsOn     []string   `json:"depends_on,omitempty"`
-	Retry         int        `json:"retry,omitempty"`
-	BackoffMS     int64      `json:"backoff_ms,omitempty"`
-	TimeoutMS     int64      `json:"timeout_ms,omitempty"`
-	OnFailure     string     `json:"on_failure,omitempty"`
-	Span          lexer.Span `json:"span"`
+	ID            string            `json:"id"`
+	Bind          string            `json:"bind,omitempty"`
+	ContentHash   string            `json:"content_hash"`
+	Op            string            `json:"op"` // const | pure_call | effect_call | speculate_read | agent_run | verify_taint | approval_gate | branch | loop | return
+	Symbol        string            `json:"symbol,omitempty"`
+	Capability    string            `json:"capability,omitempty"`
+	Risk          string            `json:"risk,omitempty"`
+	Speculatable  bool              `json:"speculatable,omitempty"`
+	TaintedOutput bool              `json:"tainted_output,omitempty"`
+	Inputs        []IRExpr          `json:"inputs,omitempty"`
+	LoopInit      map[string]IRExpr `json:"loop_init,omitempty"`
+	LoopOut       []string          `json:"loop_out,omitempty"`
+	Body          []IRStmt          `json:"body,omitempty"`
+	When          *IRExpr           `json:"when,omitempty"`
+	DependsOn     []string          `json:"depends_on,omitempty"`
+	Retry         int               `json:"retry,omitempty"`
+	BackoffMS     int64             `json:"backoff_ms,omitempty"`
+	TimeoutMS     int64             `json:"timeout_ms,omitempty"`
+	OnFailure     string            `json:"on_failure,omitempty"`
+	Span          lexer.Span        `json:"span"`
 }
 
 type IRGraph struct {
@@ -235,6 +243,11 @@ func normalizeModuleLiterals(mod *IRModule) {
 			for ai := range n.Inputs {
 				normalizeExpr(&n.Inputs[ai])
 			}
+			for k, v := range n.LoopInit {
+				normalizeExpr(&v)
+				n.LoopInit[k] = v
+			}
+			normalizeStmts(n.Body)
 			if n.When != nil {
 				normalizeExpr(n.When)
 			}
@@ -245,6 +258,9 @@ func normalizeModuleLiterals(mod *IRModule) {
 func normalizeStmts(stmts []IRStmt) {
 	for i := range stmts {
 		st := &stmts[i]
+		for ai := range st.Args {
+			normalizeExpr(&st.Args[ai])
+		}
 		if st.Expr != nil {
 			normalizeExpr(st.Expr)
 		}

@@ -329,6 +329,33 @@ func (p *parser) parseTypeRef() (ast.TypeRef, error) {
 		}
 		return ast.TypeRef{Name: "Record", Fields: fields, Span: t.Span}, nil
 	}
+	if p.match(lexer.Fn) {
+		if _, err := p.expect(lexer.LParen, "opening function type parameters"); err != nil {
+			return ast.TypeRef{}, err
+		}
+		var params []ast.TypeRef
+		for !p.check(lexer.RParen) {
+			pt, err := p.parseTypeRef()
+			if err != nil {
+				return ast.TypeRef{}, err
+			}
+			params = append(params, pt)
+			if !p.match(lexer.Comma) {
+				break
+			}
+		}
+		if _, err := p.expect(lexer.RParen, "closing function type parameters"); err != nil {
+			return ast.TypeRef{}, err
+		}
+		if _, err := p.expect(lexer.Arrow, "after function type parameters"); err != nil {
+			return ast.TypeRef{}, err
+		}
+		ret, err := p.parseTypeRef()
+		if err != nil {
+			return ast.TypeRef{}, err
+		}
+		return ast.TypeRef{Name: "Fn", IsFunc: true, Params: params, Return: &ret, Span: t.Span}, nil
+	}
 	name, err := p.parseIdentOrKeywordWord()
 	if err != nil {
 		return ast.TypeRef{}, err
@@ -478,6 +505,12 @@ func (p *parser) parseCapDecl(pub bool) (ast.Decl, error) {
 				return nil, err
 			}
 			capDecl.Paths = list
+		case "commands":
+			list, err := p.parseStringList()
+			if err != nil {
+				return nil, err
+			}
+			capDecl.Commands = list
 		default:
 			return nil, fmt.Errorf("%s: unknown capability field %q", p.cur().Span, key)
 		}
@@ -829,14 +862,29 @@ func (p *parser) parseStmt() (ast.Stmt, error) {
 		}
 		return &ast.ForStmt{IndexName: idxName, VarName: varName, Iterable: iterExpr, Body: body, Span: span}, nil
 	}
-	if (p.check(lexer.Ident) || isSoftKeyword(p.cur().Kind)) && p.peekKind(1) == lexer.Assign {
-		nameTok := p.advance()
-		p.advance() // '='
-		val, err := p.parseExpr()
+	if p.check(lexer.While) {
+		span := p.advance().Span
+		cond, err := p.parseExpr()
 		if err != nil {
 			return nil, err
 		}
-		return &ast.AssignStmt{Name: nameTok.Lexeme, Value: val, Span: nameTok.Span}, nil
+		if _, err := p.expect(lexer.LBrace, "opening while body"); err != nil {
+			return nil, err
+		}
+		body, err := p.parseBlockBody()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(lexer.RBrace, "closing while body"); err != nil {
+			return nil, err
+		}
+		return &ast.WhileStmt{Cond: cond, Body: body, Span: span}, nil
+	}
+	if p.check(lexer.Break) {
+		return &ast.BreakStmt{Span: p.advance().Span}, nil
+	}
+	if p.check(lexer.Continue) && !isAssignToken(p.peekKind(1)) {
+		return &ast.ContinueStmt{Span: p.advance().Span}, nil
 	}
 	if p.check(lexer.Return) {
 		span := p.advance().Span
@@ -879,11 +927,50 @@ func (p *parser) parseStmt() (ast.Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	if isAssignToken(p.cur().Kind) {
+		opTok := p.advance()
+		rhs, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		compOp := ""
+		switch opTok.Kind {
+		case lexer.PlusAssign:
+			compOp = "+"
+		case lexer.MinusAssign:
+			compOp = "-"
+		case lexer.StarAssign:
+			compOp = "*"
+		case lexer.SlashAssign:
+			compOp = "/"
+		}
+		val := rhs
+		if compOp != "" {
+			val = &ast.BinaryExpr{Op: compOp, Left: expr, Right: rhs, Span: opTok.Span}
+		}
+		switch lhs := expr.(type) {
+		case *ast.IdentExpr:
+			return &ast.AssignStmt{Name: lhs.Name, Value: val, Span: opTok.Span}, nil
+		case *ast.IndexExpr:
+			return &ast.IndexAssignStmt{Target: lhs.Target, Index: lhs.Index, Value: val, Span: opTok.Span}, nil
+		default:
+			return nil, fmt.Errorf("%s: invalid assignment target", opTok.Span)
+		}
+	}
 	mod, err := p.parseModifiers()
 	if err != nil {
 		return nil, err
 	}
 	return &ast.ExprStmt{Expr: expr, Mod: mod, Span: expr.GetSpan()}, nil
+}
+
+func isAssignToken(k lexer.Kind) bool {
+	switch k {
+	case lexer.Assign, lexer.PlusAssign, lexer.MinusAssign, lexer.StarAssign, lexer.SlashAssign:
+		return true
+	default:
+		return false
+	}
 }
 
 func (p *parser) parseModifiers() (ast.Modifiers, error) {
@@ -1123,6 +1210,11 @@ func (p *parser) parsePostfix() (ast.Expr, error) {
 				expr = &ast.StructExpr{TypeName: id.Name, Fields: fields, Span: id.Span}
 				continue
 			}
+		}
+		if p.check(lexer.Question) && (p.pos == 0 || p.cur().Span.Line == p.tokens[p.pos-1].Span.Line) {
+			qTok := p.advance()
+			expr = &ast.TryExpr{Target: expr, Span: qTok.Span}
+			continue
 		}
 		break
 	}

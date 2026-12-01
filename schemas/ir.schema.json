@@ -31,7 +31,8 @@
           "effect": { "type": "string" },
           "risk": { "enum": ["read", "safe", "mutate", "danger"] },
           "hosts": { "type": "array", "items": { "type": "string" } },
-          "paths": { "type": "array", "items": { "type": "string" } }
+          "paths": { "type": "array", "items": { "type": "string" } },
+          "commands": { "type": "array", "items": { "type": "string" } }
         }
       }
     },
@@ -77,6 +78,7 @@
                     "verify_taint",
                     "approval_gate",
                     "branch",
+                    "loop",
                     "return"
                   ]
                 },
@@ -85,6 +87,9 @@
                 "risk": { "enum": ["", "read", "safe", "mutate", "danger"] },
                 "speculatable": { "type": "boolean" },
                 "tainted_output": { "type": "boolean" },
+                "loop_init": { "type": "object" },
+                "loop_out": { "type": "array", "items": { "type": "string" } },
+                "body": { "type": "array" },
                 "depends_on": { "type": "array", "items": { "type": "string" } },
                 "retry": { "type": "integer", "minimum": 0, "maximum": 5 },
                 "backoff_ms": { "type": "integer", "minimum": 0 },
