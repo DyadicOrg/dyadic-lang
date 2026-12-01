@@ -41,7 +41,7 @@ jobs:
           ./dyadic run /tmp/research.dyc --sandbox /tmp/sandbox --approve --param url=https://dyadic.app/docs --bundle /tmp/research.bundle.json
           ./dyadic verify /tmp/research.bundle.json
           ./dyadic build examples/wasm-math -o /tmp/math.wasm
-          ./dyadic build examples/wasm-math --opt -o /tmp/math.opt.dyc
+          ./dyadic build examples/wasm-math --target ir --opt -o /tmp/math.opt.dyc
           ./dyadic build examples/wasm-math --target vm -o /tmp/math.dybc
           ./dyadic disasm --opt examples/wasm-math
           ./dyadic run /tmp/math.dybc --graph fib --param n=10
