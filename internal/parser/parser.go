@@ -1771,33 +1771,59 @@ func (p *parser) parseStringToken(tok lexer.Token) (ast.Expr, error) {
 			hasInterp = true
 			flushLit()
 			i += 2
-			start := i
 			depth := 1
 			inStr := false
 			esc := false
+			var exprBuf strings.Builder
 			for i < len(raw) && depth > 0 {
 				ch := raw[i]
 				if inStr {
 					if esc {
+						exprBuf.WriteByte(ch)
 						esc = false
-					} else if ch == '\\' {
+						i++
+						continue
+					}
+					if ch == '\\' && i+1 < len(raw) {
+						if raw[i+1] == '"' {
+							exprBuf.WriteByte('"')
+							inStr = false
+							i += 2
+							continue
+						}
+						exprBuf.WriteByte(ch)
 						esc = true
-					} else if ch == '"' {
+						i++
+						continue
+					}
+					exprBuf.WriteByte(ch)
+					if ch == '"' {
 						inStr = false
 					}
 					i++
 					continue
 				}
+				if ch == '\\' && i+1 < len(raw) && raw[i+1] == '"' {
+					exprBuf.WriteByte('"')
+					inStr = true
+					i += 2
+					continue
+				}
 				switch ch {
 				case '"':
+					exprBuf.WriteByte(ch)
 					inStr = true
 				case '{':
 					depth++
+					exprBuf.WriteByte(ch)
 				case '}':
 					depth--
 					if depth == 0 {
 						goto foundEnd
 					}
+					exprBuf.WriteByte(ch)
+				default:
+					exprBuf.WriteByte(ch)
 				}
 				i++
 			}
@@ -1805,7 +1831,7 @@ func (p *parser) parseStringToken(tok lexer.Token) (ast.Expr, error) {
 			if depth != 0 {
 				return nil, fmt.Errorf("%s: unterminated string interpolation ${...}", tok.Span)
 			}
-			exprSrc := strings.TrimSpace(raw[start:i])
+			exprSrc := strings.TrimSpace(exprBuf.String())
 			if exprSrc == "" {
 				return nil, fmt.Errorf("%s: empty string interpolation ${}", tok.Span)
 			}

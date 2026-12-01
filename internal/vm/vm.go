@@ -1034,6 +1034,10 @@ func callVMBuiltinOrChunk(bm *BytecodeModule, name string, args []any, steps *in
 			}
 			return false, nil
 		}
+		if mp, ok := args[0].(map[string]any); ok {
+			_, exists := mp[asString(args[1])]
+			return exists, nil
+		}
 		return strings.Contains(asString(args[0]), asString(args[1])), nil
 	case "sha256":
 		if len(args) == 0 {

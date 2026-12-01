@@ -344,6 +344,9 @@ func optimizeExpr(e IRExpr) IRExpr {
 				}
 			}
 		}
+		if a.Kind == "unary" && a.Name == e.Name && len(a.Args) == 1 && (e.Name == "!" || e.Name == "-") {
+			return a.Args[0]
+		}
 		return IRExpr{Kind: "unary", Name: e.Name, Args: []IRExpr{a}}
 
 	case "binary":
@@ -393,6 +396,14 @@ func optimizeExpr(e IRExpr) IRExpr {
 					return r
 				}
 			}
+			if r.Kind == "lit" && r.LitKind == "bool" && isPureSideEffectFree(l) {
+				if b, ok := r.Value.(bool); ok {
+					if b {
+						return l
+					}
+					return IRExpr{Kind: "lit", LitKind: "bool", Value: false}
+				}
+			}
 		case "||":
 			if l.Kind == "lit" && l.LitKind == "bool" {
 				if b, ok := l.Value.(bool); ok {
@@ -400,6 +411,14 @@ func optimizeExpr(e IRExpr) IRExpr {
 						return IRExpr{Kind: "lit", LitKind: "bool", Value: true}
 					}
 					return r
+				}
+			}
+			if r.Kind == "lit" && r.LitKind == "bool" && isPureSideEffectFree(l) {
+				if b, ok := r.Value.(bool); ok {
+					if b {
+						return IRExpr{Kind: "lit", LitKind: "bool", Value: true}
+					}
+					return l
 				}
 			}
 		}
@@ -430,12 +449,20 @@ func optimizeExpr(e IRExpr) IRExpr {
 			c := optimizeExpr(*e.Cond)
 			out.Cond = &c
 		}
-		out.Arms = make([]IRMatchArm, len(e.Arms))
-		for i, arm := range e.Arms {
+		arms := make([]IRMatchArm, 0, len(e.Arms))
+		for _, arm := range e.Arms {
 			ac := arm
 			if arm.Guard != nil {
 				g := optimizeExpr(*arm.Guard)
 				ac.Guard = &g
+				if g.Kind == "lit" && g.LitKind == "bool" {
+					if gb, ok := g.Value.(bool); ok {
+						if !gb {
+							continue
+						}
+						ac.Guard = nil
+					}
+				}
 			}
 			if arm.Body.Kind != "" {
 				ac.Body = optimizeExpr(arm.Body)
@@ -443,8 +470,30 @@ func optimizeExpr(e IRExpr) IRExpr {
 			if len(arm.Stmts) > 0 {
 				ac.Stmts = optimizeStmts(arm.Stmts)
 			}
-			out.Arms[i] = ac
+			arms = append(arms, ac)
+			if ac.Guard == nil && (ac.Pattern == "_" || (ac.EnumName == "" && ac.LitKind == "" && len(ac.Binds) == 0 && len(ac.Pattern) > 0 && ac.Pattern[0] >= 'a' && ac.Pattern[0] <= 'z')) {
+				break
+			}
 		}
+		if out.Cond != nil && out.Cond.Kind == "lit" {
+			subjPat := fmt.Sprint(out.Cond.Value)
+			for _, arm := range arms {
+				if arm.LitKind != "" && arm.LitKind == out.Cond.LitKind {
+					if arm.Pattern != subjPat {
+						continue
+					}
+					if arm.Guard == nil && len(arm.Stmts) == 0 && arm.Body.Kind != "" {
+						return arm.Body
+					}
+					break
+				}
+				if arm.Pattern == "_" && arm.Guard == nil && len(arm.Stmts) == 0 && arm.Body.Kind != "" {
+					return arm.Body
+				}
+				break
+			}
+		}
+		out.Arms = arms
 		return out
 	}
 	return e

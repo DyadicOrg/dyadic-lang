@@ -858,6 +858,10 @@ func callPureOrBuiltinWithCtx(ctx context.Context, sess *runSession, g *ir.IRGra
 			}
 			return false, nil
 		}
+		if mp, ok := args[0].(map[string]any); ok {
+			_, exists := mp[asString(args[1])]
+			return exists, nil
+		}
 		return strings.Contains(asString(args[0]), asString(args[1])), nil
 	case "keys":
 		if len(args) == 0 {

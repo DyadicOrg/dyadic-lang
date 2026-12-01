@@ -259,3 +259,73 @@ workflow main(x: Int) -> Int with [Console] {
 		t.Fatalf("expected fewer graph nodes after pruning unused_pure: orig=%d opt=%d", len(orig.Graphs[0].Nodes), len(g.Nodes))
 	}
 }
+
+func TestOptimizeModuleMatchFoldingAndBoolIdentities(t *testing.T) {
+	src := `module demo.opt_match
+
+cap Console {
+  effect io.write
+  risk safe
+}
+
+pub fn eval_match_and_bools(a: Bool, x: Int) -> Int {
+  let double_not = !!a
+  let and_true = a && true
+  let or_false = a || false
+  let m = match 2 {
+    1 => 100,
+    2 when false => 200,
+    2 => 42,
+    v when v > 0 => 77,
+    _ => 99,
+  }
+  let base = if double_not == and_true && or_false == a { m } else { 0 }
+  base + x
+}
+
+workflow main(x: Int) -> Int with [Console] {
+  let skipped = 10 when false
+  io.println("x=" + str(x))
+  eval_match_and_bools(true, x) + skipped
+}
+`
+	orig := compileWave2Module(t, src)
+	opt, err := OptimizeModule(orig)
+	if err != nil {
+		t.Fatalf("OptimizeModule failed: %v", err)
+	}
+	var fn *IRFunction
+	for i := range opt.Functions {
+		if opt.Functions[i].Name == "eval_match_and_bools" {
+			fn = &opt.Functions[i]
+			break
+		}
+	}
+	if fn == nil {
+		t.Fatalf("missing eval_match_and_bools")
+	}
+	// !!a -> a
+	if fn.Body[0].Expr == nil || fn.Body[0].Expr.Kind != "var" || fn.Body[0].Expr.Name != "a" {
+		t.Fatalf("expected !!a to fold to var a, got %+v", fn.Body[0].Expr)
+	}
+	// a && true -> a
+	if fn.Body[1].Expr == nil || fn.Body[1].Expr.Kind != "var" || fn.Body[1].Expr.Name != "a" {
+		t.Fatalf("expected a && true to fold to var a, got %+v", fn.Body[1].Expr)
+	}
+	// a || false -> a
+	if fn.Body[2].Expr == nil || fn.Body[2].Expr.Kind != "var" || fn.Body[2].Expr.Name != "a" {
+		t.Fatalf("expected a || false to fold to var a, got %+v", fn.Body[2].Expr)
+	}
+	// match 2 with pruned false-guard arm should fold to lit 42
+	if fn.Body[3].Expr == nil || fn.Body[3].Expr.Kind != "lit" || fn.Body[3].Expr.Value != int64(42) {
+		t.Fatalf("expected constant match 2 to fold to lit 42, got %+v", fn.Body[3].Expr)
+	}
+	if len(opt.Graphs) != 1 {
+		t.Fatalf("expected 1 workflow graph, got %d", len(opt.Graphs))
+	}
+	for _, n := range opt.Graphs[0].Nodes {
+		if n.ContentHash == "" {
+			t.Fatalf("missing ContentHash after optimization on node %+v", n)
+		}
+	}
+}
